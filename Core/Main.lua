@@ -219,8 +219,10 @@ function Main:SetupSlashCommands()
             SE:SetDryRun(false)
             addon:Print("=== nothing was moved ===")
 
-        elseif msg == "openclams" or msg == "clams" then
-            -- Open all clams in bags
+        elseif msg == "opencontainers" or msg == "containers"
+            or msg == "openclams" or msg == "clams" then
+            -- Open every openable container in bags. The clam-era command
+            -- names are kept as aliases so existing macros keep working.
             addon.Modules.ClamOpener:Open()
 
         elseif msg == "debug" then
@@ -413,7 +415,7 @@ function Main:SetupSlashCommands()
             addon:Print(L["/guda settings - Open settings"])
             addon:Print(L["/guda sort - Sort bags"])
             addon:Print(L["/guda sortbank - Sort bank"])
-            addon:Print(L["/guda openclams - Open all clams in bags"])
+            addon:Print(L["/guda openclams - Open all containers in bags"])
             addon:Print(L["/guda track - Toggle item tracking"])
             addon:Print(L["/guda debug - Toggle debug mode"])
             addon:Print(L["/guda debugsort - Toggle sort debug output"])

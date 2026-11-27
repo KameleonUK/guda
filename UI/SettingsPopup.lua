@@ -6,6 +6,29 @@ local addon = Guda
 local SettingsPopup = {}
 addon.Modules.SettingsPopup = SettingsPopup
 
+-- Enable/disable the "Clams only" sub-option to follow its parent.
+--
+-- Declared HERE, at the top of the file, because it is a file-local and
+-- Guda_SettingsPopup_OnShow (far above its natural home next to the
+-- checkbox handlers) calls it. A local defined later in the file is not in
+-- scope for a function defined earlier -- it reads as nil at runtime.
+local function Guda_UpdateClamsOnlyState()
+    local sub = getglobal("Guda_SettingsPopup_ClamsOnlyCheckbox")
+    if not sub then return end
+    local parentOn = false
+    if Guda and Guda.Modules and Guda.Modules.DB then
+        parentOn = Guda.Modules.DB:GetSetting("autoOpenClams") and true or false
+    end
+    local text = getglobal(sub:GetName().."Text")
+    if parentOn then
+        sub:Enable()
+        if text then text:SetTextColor(1, 0.82, 0) end
+    else
+        sub:Disable()
+        if text then text:SetTextColor(0.5, 0.5, 0.5) end
+    end
+end
+
 -- Section header helper: creates gold-colored section label with separator line
 local function CreateSectionHeader(parent, text, yOffset)
     local label = parent:CreateFontString(nil, "OVERLAY", "GameFontNormal")
@@ -354,6 +377,12 @@ function Guda_SettingsPopup_OnShow(self)
     if autoOpenClamsCheckbox then
         local autoOpenClams = Guda.Modules.DB:GetSetting("autoOpenClams") and true or false
         autoOpenClamsCheckbox:SetChecked(autoOpenClams and 1 or 0)
+    end
+    local clamsOnlyCheckbox = getglobal("Guda_SettingsPopup_ClamsOnlyCheckbox")
+    if clamsOnlyCheckbox then
+        local clamsOnly = Guda.Modules.DB:GetSetting("openContainersClamsOnly") and true or false
+        clamsOnlyCheckbox:SetChecked(clamsOnly and 1 or 0)
+        Guda_UpdateClamsOnlyState()
     end
 
     if bagViewDropdown then
@@ -1592,33 +1621,61 @@ function Guda_SettingsPopup_AutoLootCheckbox_OnClick(self)
     end
 end
 
--- Auto Open Clams Checkbox OnLoad
+-- Auto Open Containers Checkbox OnLoad
 function Guda_SettingsPopup_AutoOpenClamsCheckbox_OnLoad(self)
     local text = getglobal(self:GetName().."Text")
     if text then
-        text:SetText(Guda_L["Auto Open Clams"])
+        text:SetText(Guda_L["Auto Open Containers"])
         local font, _, flags = text:GetFont()
         if font then text:SetFont(font, 13, flags) end
     end
 
-    self.tooltipText = Guda_L["Automatically open clams in your bags when you loot one."]
+    self.tooltipText = Guda_L["Automatically open containers in your bags when you loot one."]
 
     local enabled = false
     if Guda and Guda.Modules and Guda.Modules.DB then
         enabled = Guda.Modules.DB:GetSetting("autoOpenClams") and true or false
     end
     self:SetChecked(enabled and 1 or 0)
+    Guda_UpdateClamsOnlyState()
 end
 
--- Auto Open Clams Checkbox OnClick
+-- Auto Open Containers Checkbox OnClick
 function Guda_SettingsPopup_AutoOpenClamsCheckbox_OnClick(self)
     local isChecked = self:GetChecked() == 1
     if Guda and Guda.Modules and Guda.Modules.DB then
         Guda.Modules.DB:SetSetting("autoOpenClams", isChecked)
     end
-    -- If enabling, kick off an immediate run for any clams already in bags.
+    Guda_UpdateClamsOnlyState()
+    -- If enabling, kick off an immediate run for anything already in bags.
     if isChecked and Guda.Modules.ClamOpener then
         Guda.Modules.ClamOpener:Open(true)
+    end
+end
+
+-- "Clams only" sub-option: narrows the opener back to the four vanilla clams.
+function Guda_SettingsPopup_ClamsOnlyCheckbox_OnLoad(self)
+    local text = getglobal(self:GetName().."Text")
+    if text then
+        text:SetText(Guda_L["Clams only"])
+        local font, _, flags = text:GetFont()
+        if font then text:SetFont(font, 12, flags) end
+    end
+
+    self.tooltipText = Guda_L["Only open clams, not other containers such as lockboxes, sacks and gifts."]
+
+    local enabled = false
+    if Guda and Guda.Modules and Guda.Modules.DB then
+        enabled = Guda.Modules.DB:GetSetting("openContainersClamsOnly") and true or false
+    end
+    self:SetChecked(enabled and 1 or 0)
+    Guda_UpdateClamsOnlyState()
+end
+
+function Guda_SettingsPopup_ClamsOnlyCheckbox_OnClick(self)
+    local isChecked = self:GetChecked() == 1
+    if Guda and Guda.Modules and Guda.Modules.DB then
+        Guda.Modules.DB:SetSetting("openContainersClamsOnly", isChecked)
     end
 end
 

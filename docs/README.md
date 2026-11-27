@@ -6,7 +6,7 @@ Local copy of the ClassicAPI Lua reference, fetched from:
 
     https://raw.githubusercontent.com/brues-code/ClassicAPI/master/docs/API.md
 
-Downloaded 2026-07-28. **591 KB / 13,405 lines.**
+Downloaded 2026-11-27. **1426 KB / 33,556 lines.**
 
 ### Read this file directly. Do not fetch a summary of it.
 
@@ -46,6 +46,7 @@ Then diff against the previous copy and note anything new below.
 | Date | Note |
 |---|---|
 | 2026-07-28 | Initial download. `CLASSIC_API_VERSION = 10705` on this client. |
+| 2026-11-27 | Refreshed: 13,405 -> 33,556 lines. The reference has grown 2.5x. New since the first copy, among much else: `C_Container.GetContainerItemQuestInfo`, `GetContainerItemEquipmentSetInfo`, `IsContainerItemOpenable`, `PlayerHasHearthstone` / `UseHearthstone`, `CalculateTotalNumberOfFreeBagSlots`, `SetItemSearch`, `GetContainerItemDurability`, the `C_AddOnProfiler` namespace, `texture:SetMask`, and the mouse-propagation widget methods. The AddOns root keeps two copies (`API.md` = previous release, `API-Latest.md` = newest) so releases can be diffed. |
 
 ---
 

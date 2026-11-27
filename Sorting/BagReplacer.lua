@@ -13,15 +13,27 @@ local C = addon.Constants
 --===========================================================================
 -- Run generation
 --
--- Every deferred step in this module is a Guda_ScheduleTimer closure, and
--- Guda_ScheduleTimer has no cancel API -- once scheduled, a timer WILL fire.
--- All the state those closures touch (pendingSlots, bagUpdateCallback, ...)
--- is file-local and shared by every replacement, so a timer left over from a
--- finished or aborted run can wake up during the NEXT run and act on it.
+-- Every deferred step in this module is a Guda_ScheduleTimer closure, and all
+-- the state those closures touch (pendingSlots, bagUpdateCallback, ...) is
+-- file-local and shared by every replacement. A timer left over from a
+-- finished or aborted run could wake up during the NEXT run and act on it.
 --
--- Each Execute bumps runID. Every deferred continuation captures the value
--- current when it was scheduled and returns early if it no longer matches,
--- which makes a stale timer inert instead of destructive.
+-- TWO defences, deliberately both:
+--
+--   1. CANCELLATION (primary). Guda_ScheduleTimer now returns a cancel handle
+--      (C_Timer.NewTimer), so the two waits that own a safety timeout --
+--      WaitForLocksCleared and WaitForBagUpdate -- cancel it when the event
+--      they were waiting for arrives. A completed wait leaves no live timer.
+--
+--   2. RUN GENERATION (defence in depth). Each Execute bumps runID; every
+--      deferred continuation captures the value current when it was scheduled
+--      and returns early if it no longer matches. This still covers a timer
+--      already mid-flight when Cancel lands, and the deferred steps that do
+--      not hold a handle.
+--
+-- Guard 2 alone was the original fix for "bag swap works on the 3rd try". It
+-- worked, but it made every stale timer fire and then decide to do nothing;
+-- guard 1 stops them being scheduled into the next run at all.
 --===========================================================================
 local runID = 0
 
@@ -30,7 +42,14 @@ local function IsStale(myRun)
 end
 
 --===========================================================================
--- Stage tracing (temporary; see DEBUG_COMMANDS.md)
+-- Stage tracing (see DEBUG_COMMANDS.md)
+--
+-- STILL HERE ON PURPOSE. The timer mechanism underneath this state machine was
+-- just replaced (pooled OnUpdate frames -> C_Timer.NewTimer with cancellation),
+-- so this is the only way to see what a failing replacement actually did. It is
+-- gated behind DEBUG_SORT (/guda debugsort) and costs nothing when off. Remove
+-- it once extended play on the new timers has gone a while without a
+-- recurrence -- not before.
 --
 -- Bag replacement is a multi-step, timer-driven state machine that mixes
 -- cursor operations with atomic swaps. When it fails partway the symptom is
@@ -82,6 +101,9 @@ local pendingCount = 0
 local pendingSet = {}         -- bagID*1000+slot -> true
 local waitingForLocks = false
 local onLocksCleared = nil
+-- Cancel handle for the lock-wait timeout, so the event path can stop the
+-- timer rather than leaving it to fire into a finished wait.
+local lockTimeout = nil
 
 local function AddPendingLock(bagID, slot)
     local key = bagID * 1000 + slot
@@ -119,6 +141,13 @@ replacerFrame:SetScript("OnEvent", function()
             waitingForLocks = false
             local cb = onLocksCleared
             onLocksCleared = nil
+            -- The locks cleared via the event, so the safety timeout is no
+            -- longer wanted: cancel it instead of letting it fire later and
+            -- call ClearCursor() during whatever is running by then.
+            if lockTimeout then
+                lockTimeout:Cancel()
+                lockTimeout = nil
+            end
             ClearPendingLocks()
             cb()
         end
@@ -154,7 +183,7 @@ local function WaitForLocksCleared(callback, timeout, minDelay)
         end
         waitingForLocks = true
         onLocksCleared = callback
-        Guda_ScheduleTimer(timeout, function()
+        lockTimeout = Guda_ScheduleTimer(timeout, function()
             if IsStale(myRun) then return end
             if waitingForLocks then
                 waitingForLocks = false
@@ -436,6 +465,9 @@ local bagUpdateFrame = CreateFrame("Frame")
 local bagUpdateCallback = nil
 local bagUpdateTarget = nil
 local bagUpdateRun = nil
+-- Cancel handle for the safety timeout, so clearing the wait also stops the
+-- timer instead of leaving it to fire and check whether it is still relevant.
+local bagUpdateTimeout = nil
 
 -- Assignment to the forward local declared above. Note this is NOT
 -- `local function` / `function ClearBagUpdateWait()` -- the first would shadow
@@ -446,6 +478,13 @@ ClearBagUpdateWait = function()
     bagUpdateCallback = nil
     bagUpdateTarget = nil
     bagUpdateRun = nil
+    -- Stop the safety timeout outright. Guda_ScheduleTimer returns a cancel
+    -- handle (C_Timer.NewTimer), so a wait that completes normally no longer
+    -- leaves a live timer behind to wake up during a later run.
+    if bagUpdateTimeout then
+        bagUpdateTimeout:Cancel()
+        bagUpdateTimeout = nil
+    end
 end
 
 bagUpdateFrame:SetScript("OnEvent", function()
@@ -472,13 +511,17 @@ local function WaitForBagUpdate(targetBagID, callback)
     bagUpdateRun = myRun
     bagUpdateFrame:RegisterEvent("BAG_UPDATE")
 
-    -- Safety timeout. This timer cannot be cancelled, so it must verify that
-    -- the wait it is timing out is still the one it armed. Checking only
-    -- `bagUpdateCallback` was the bug behind "bag swap works on the 3rd try":
-    -- a leftover timer from a previous attempt saw the CURRENT attempt's
-    -- callback installed, unregistered BAG_UPDATE, and ran that callback
-    -- early -- finalizing a replacement the server had not yet confirmed.
-    Guda_ScheduleTimer(T(1.5), function()
+    -- Safety timeout, now CANCELLABLE: ClearBagUpdateWait cancels it, so a
+    -- completed or aborted wait cannot leave a live timer behind at all.
+    --
+    -- The myRun / bagUpdateRun checks below are kept as defence in depth. They
+    -- were the original fix for "bag swap works on the 3rd try": a leftover
+    -- timer from a previous attempt saw the CURRENT attempt's callback
+    -- installed, unregistered BAG_UPDATE, and ran that callback early --
+    -- finalizing a replacement the server had not yet confirmed. Cancellation
+    -- now prevents that by construction; the guards cost nothing and still
+    -- cover the window between Cancel() and a timer already mid-flight.
+    bagUpdateTimeout = Guda_ScheduleTimer(T(1.5), function()
         if IsStale(myRun) then return end
         if bagUpdateCallback and bagUpdateRun == myRun then
             addon:DebugSort("[BagReplacer] BAG_UPDATE timeout for bag %d, proceeding", targetBagID)

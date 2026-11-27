@@ -356,7 +356,7 @@
                         </Scripts>
                     </CheckButton>
 
-                    <!-- Auto Open Clams Checkbox -->
+                    <!-- Auto Open Containers Checkbox -->
                     <CheckButton name="Guda_SettingsPopup_AutoOpenClamsCheckbox" inherits="OptionsCheckButtonTemplate">
                         <Anchors>
                             <Anchor point="LEFT" relativePoint="RIGHT" relativeTo="Guda_SettingsPopup_AutoVendorJunkCheckbox">
@@ -366,6 +366,20 @@
                         <Scripts>
                             <OnLoad>Guda_SettingsPopup_AutoOpenClamsCheckbox_OnLoad(this)</OnLoad>
                             <OnClick>Guda_SettingsPopup_AutoOpenClamsCheckbox_OnClick(this)</OnClick>
+                        </Scripts>
+                    </CheckButton>
+
+                    <!-- "Clams only" sub-option, indented under Auto Open Containers -->
+                    <CheckButton name="Guda_SettingsPopup_ClamsOnlyCheckbox" inherits="OptionsCheckButtonTemplate">
+                        <Size><AbsDimension x="20" y="20"/></Size>
+                        <Anchors>
+                            <Anchor point="TOPLEFT" relativePoint="BOTTOMLEFT" relativeTo="Guda_SettingsPopup_AutoOpenClamsCheckbox">
+                                <Offset><AbsDimension x="16" y="2"/></Offset>
+                            </Anchor>
+                        </Anchors>
+                        <Scripts>
+                            <OnLoad>Guda_SettingsPopup_ClamsOnlyCheckbox_OnLoad(this)</OnLoad>
+                            <OnClick>Guda_SettingsPopup_ClamsOnlyCheckbox_OnClick(this)</OnClick>
                         </Scripts>
                     </CheckButton>
                 </Frames>

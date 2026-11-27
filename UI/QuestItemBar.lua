@@ -290,14 +290,26 @@ function QuestItemBar:Update()
                 end
                 
                 if arg1 == "LeftButton" then
+                    -- Carrying an item: pin it into THIS slot.
+                    --
+                    -- The old code here set up a tooltip scan, declared an
+                    -- unused `link` and gave up ("getting link from cursor is
+                    -- hard in 1.12"). That is no longer true: ItemButton's
+                    -- drag tracking records what was picked up, and
+                    -- Guda_GetCursorItemInfo returns its itemID.
                     if CursorHasItem() then
-                        -- Try to pin item on cursor
-                        local tooltip = addon.Modules.Utils:GetScanTooltip()
-                        tooltip:SetOwner(WorldFrame, "ANCHOR_NONE")
-                        tooltip:SetCursorItem()
-                        local link = nil
-                        -- In 1.12, getting link from cursor is hard.
-                        -- We'll rely on Alt-Click from bags for pinning.
+                        local info = Guda_GetCursorItemInfo and Guda_GetCursorItemInfo()
+                        if info and info.itemID then
+                            QuestItemBar:PinItem(info.itemID, index)
+                            -- Put the item back where it came from so pinning
+                            -- does not cost the player the item off the cursor.
+                            if info.bagID and info.slotID then
+                                PickupContainerItem(info.bagID, info.slotID)
+                            end
+                            if Guda_ClearCursorItem then Guda_ClearCursorItem() end
+                            QuestItemBar:Update()
+                            return
+                        end
                     end
 
                     if not IsShiftKeyDown() then
@@ -343,8 +355,17 @@ function QuestItemBar:Update()
             
             button:SetScript("OnClick", function()
                 if arg1 == "LeftButton" then
+                    -- Empty slot: a carried item is pinned into it.
                     if CursorHasItem() then
-                        -- Pinning from cursor is hard in 1.12 without hooks.
+                        local info = Guda_GetCursorItemInfo and Guda_GetCursorItemInfo()
+                        if info and info.itemID then
+                            QuestItemBar:PinItem(info.itemID, index)
+                            if info.bagID and info.slotID then
+                                PickupContainerItem(info.bagID, info.slotID)
+                            end
+                            if Guda_ClearCursorItem then Guda_ClearCursorItem() end
+                            QuestItemBar:Update()
+                        end
                     end
                 elseif arg1 == "RightButton" then
                     if IsAltKeyDown() then
@@ -638,15 +659,11 @@ function QuestItemBar:UpdateFlyout(parent)
                 end
             end
             
-            if arg1 == "LeftButton" then
-                QuestItemBar:PinItem(this.itemID, targetSlot)
-            elseif arg1 == "RightButton" then
-                -- Both clicks now work on targetSlot based on context, 
-                -- but we'll keep RightButton for slot 2 as a fallback/original behavior 
-                -- or just make it also use targetSlot if we want "both clicks work on mouse 1".
-                -- The requirement says "make both clicks work on mouse 1 instead of mouse 2 and mouse 1 clicks to separate bars"
-                -- This phrasing is a bit ambiguous, but contextually it means 
-                -- Mouse 1 on flyout button should replace the bar that was hovered.
+            -- Either mouse button pins into the slot whose flyout this is
+            -- (targetSlot, resolved above from the hovered bar button). The two
+            -- branches used to be separate, with a comment debating what the
+            -- behaviour should be; they had already converged on the same call.
+            if arg1 == "LeftButton" or arg1 == "RightButton" then
                 QuestItemBar:PinItem(this.itemID, targetSlot)
             end
             QuestItemBar:HideFlyout(true)

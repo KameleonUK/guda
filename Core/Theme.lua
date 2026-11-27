@@ -899,6 +899,10 @@ SlashCmdList["GUDATHEME"] = function(msg)
             scanner:SetFrameStrata("TOOLTIP")
             scanner:EnableMouse(false)
             scanner._lastFrame = nil
+            -- Deliberately an OnUpdate, not a C_Timer ticker: this tracks
+            -- GetMouseFocus() and must sample every frame to catch the moment
+            -- the pointer crosses onto a new frame. It is also debug-only
+            -- (/gudatheme scan) and lives only while scanning is on.
             scanner:SetScript("OnUpdate", function()
                 local f = GetMouseFocus()
                 if f and f ~= this._lastFrame then

@@ -12,16 +12,57 @@ addon.Modules.Utils = Utils
 local timerPool = {}
 local TIMER_POOL_MAX = 10  -- Limit pool size to prevent unbounded growth
 
+-- Schedule `callback` to run once after `delay` seconds.
+--
+-- Returns a CANCEL HANDLE: a table with :Cancel() and :IsCancelled(). Callers
+-- that may need to abandon a pending step should keep it and cancel rather
+-- than relying on a generation counter to make a stale timer inert
+-- (Sorting/BagReplacer.lua documents what that cost).
+--
+-- Built on ClassicAPI's C_Timer.NewTimer, which replaced a hand-rolled pool of
+-- OnUpdate frames. Two deliberate differences from calling C_Timer directly:
+--
+--   1. ERRORS STILL PROPAGATE. C_Timer.After and NewTimer catch errors in the
+--      callback and silently swallow them, so a fault inside a timer would
+--      vanish -- exactly the failure Core/Events.lua was fixed to stop. We
+--      pcall the callback ourselves and hand the error to geterrorhandler()
+--      UNCHANGED, so it keeps its "file:line:" prefix and reaches BugSack.
+--   2. The return is always a handle, even where C_Timer.After would do, so
+--      every call site has the same contract.
 function Guda_ScheduleTimer(delay, callback)
-    -- Try to get a frame from the pool
+    if not callback then return nil end
+
+    local function run()
+        -- Pass the error on untouched: BugGrabber keeps a message only when it
+        -- starts with "file:line:", so prefixing it loses the location and the
+        -- text. See the same reasoning in Core/Events.lua.
+        local ok, err = pcall(callback)
+        if not ok then
+            geterrorhandler()(err)
+        end
+    end
+
+    if C_Timer and C_Timer.NewTimer then
+        return C_Timer.NewTimer(delay, run)
+    end
+
+    -- Fallback: a pooled OnUpdate frame, as before. Reached only if the DLL
+    -- predates C_Timer; classicapi_check.lua lists C_Timer.NewTimer as
+    -- REQUIRED, so in a gated build this should be unreachable.
     local frame = table.remove(timerPool)
     if not frame then
         frame = CreateFrame("Frame")
     end
 
+    local cancelled = false
+    local handle = {
+        Cancel = function(self) cancelled = true end,
+        IsCancelled = function(self) return cancelled end,
+    }
+
     frame.elapsed = 0
     frame.delay = delay
-    frame.callback = callback
+    frame.callback = run
     frame:SetScript("OnUpdate", function()
         this.elapsed = this.elapsed + arg1
         if this.elapsed >= this.delay then
@@ -37,11 +78,11 @@ function Guda_ScheduleTimer(delay, callback)
             if table.getn(timerPool) < TIMER_POOL_MAX then
                 table.insert(timerPool, this)
             end
-            -- Execute callback
-            if cb then cb() end
+            if cb and not cancelled then cb() end
         end
     end)
     frame:Show()
+    return handle
 end
 
 --=============================================================================

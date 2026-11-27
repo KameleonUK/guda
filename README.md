@@ -109,6 +109,7 @@ Without the DLL, the addon works normally with single-account data only. No erro
 | `/guda bank` | Toggle bank view |
 | `/guda sort` | Sort your bags |
 | `/guda sortbank` | Sort your bank (must be at bank) |
+| `/guda opencontainers` | Open every openable container in your bags — clams, sacks, unlocked lockboxes, wrapped gifts. Aliases: `containers`, `openclams`, `clams` |
 | `/guda debug` | Toggle debug mode |
 | `/guda cleanup` | Remove characters not seen in 90 days |
 | `/guda perf` | Show performance stats and profiler timings |

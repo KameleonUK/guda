@@ -160,6 +160,17 @@ function DB:Initialize()
 	if Guda_CharDB.settings.autoOpenClams == nil then
 		Guda_CharDB.settings.autoOpenClams = false
 	end
+	-- "Clams only" narrows the container opener back to the four vanilla clams.
+	--
+	-- MIGRATION: the opener used to be clams-only by construction (a hardcoded
+	-- ID list). A user who had already enabled autoOpenClams opted into THAT
+	-- behaviour, so for them this defaults to true -- widening what the option
+	-- opens without asking would be a surprise. A fresh install, or a user who
+	-- had it off, gets the new default of all containers.
+	if Guda_CharDB.settings.openContainersClamsOnly == nil then
+		Guda_CharDB.settings.openContainersClamsOnly =
+			Guda_CharDB.settings.autoOpenClams and true or false
+	end
 
 	-- Auto-detect pfUI on first load (theme not yet set)
 	if Guda_CharDB.settings.theme == nil then

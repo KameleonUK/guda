@@ -1810,8 +1810,15 @@ function BagFrame:CreateMoneyFrame()
 	addon:Debug("MoneyFrame created via CreateMoneyFrame")
 end
 
--- Hearthstone item ID
+-- Standard Hearthstone item ID. Kept only as the login-time fast path and as
+-- the fallback when C_Container.PlayerHasHearthstone is unavailable: Turtle
+-- ships reskinned hearthstones with different itemIDs, so an itemID comparison
+-- alone misses them. See BagFrame:FindHearthstone.
 local HEARTHSTONE_ID = 6948
+
+-- Hearthstone spell. ClassicAPI's PlayerHasHearthstone matches an item whose
+-- on-use spell is this, which is what makes reskinned variants work.
+local HEARTHSTONE_SPELL_ID = 8690
 
 -- Create hearthstone display frame
 function BagFrame:CreateHearthstoneFrame()
@@ -1864,17 +1871,42 @@ function BagFrame:CreateHearthstoneFrame()
 	addon:Debug("HearthstoneFrame created")
 end
 
+-- Does this itemID count as a hearthstone?
+--
+-- C_Container.PlayerHasHearthstone() answers "is one in my bags" but returns
+-- only an itemID -- we need the bag/slot for the cooldown swipe, the tooltip
+-- and the use. So we ask it for the ID that counts on THIS server and match
+-- the slot scan against that, which picks up Turtle's reskinned hearthstones
+-- (their itemID differs; their on-use spell is still 8690).
+local function IsHearthstoneID(itemId)
+	if not itemId then return false end
+	if itemId == HEARTHSTONE_ID then return true end
+
+	-- Whatever the server considers a hearthstone, by on-use spell.
+	if C_Container and C_Container.PlayerHasHearthstone then
+		local foundID = C_Container.PlayerHasHearthstone()
+		if foundID and itemId == foundID then return true end
+	end
+
+	-- Direct check, for a hearthstone variant that is in the bank or
+	-- otherwise not where PlayerHasHearthstone looks (it scans bags 0-4).
+	-- GetItemSpell returns (spellName, spellID) -- the ID is the SECOND value.
+	if C_Item and C_Item.GetItemSpell then
+		local _, spellID = C_Item.GetItemSpell(itemId)
+		if spellID == HEARTHSTONE_SPELL_ID then return true end
+	end
+
+	return false
+end
+
 -- Find hearthstone in bags
 function BagFrame:FindHearthstone()
 	for bag = 0, 4 do
 		local numSlots = GetContainerNumSlots(bag)
 		for slot = 1, numSlots do
-			local link = GetContainerItemLink(bag, slot)
-			if link then
-				local itemId = addon.Modules.Utils:ExtractItemID(link)
-				if itemId and itemId == HEARTHSTONE_ID then
-					return bag, slot, link
-				end
+			local info = C_Container.GetContainerItemInfo(bag, slot)
+			if info and IsHearthstoneID(info.itemID) then
+				return bag, slot, info.hyperlink or GetContainerItemLink(bag, slot)
 			end
 		end
 	end
@@ -1951,16 +1983,56 @@ function BagFrame:UseHearthstone()
 	end
 end
 
--- Check if player has Disenchant spell (i.e. has Enchanting profession)
-function BagFrame:HasDisenchant()
+-- Find a spell in the player's spellbook by spellID, locale-independently.
+--
+-- The spellbook only exposes LOCALIZED names (GetSpellName(i, BOOKTYPE_SPELL)),
+-- so the old code compared them against the English literals "Disenchant" and
+-- "Pick Lock" and fell back to guessing at icon paths. On any non-enUS client
+-- that matched nothing and the buttons never appeared.
+--
+-- C_Spell.GetSpellName(spellID) gives the name in the CURRENT locale, so we
+-- resolve the ID once and compare localized-to-localized. `candidates` holds
+-- the known IDs for the spell (rank variants, or server-specific ones);
+-- `englishName` is a last-resort fallback for a client where none resolve.
+local spellNameCache = {}
+
+local function FindSpellInBook(cacheKey, candidates, englishName)
+	local wanted = spellNameCache[cacheKey]
+	if wanted == nil then
+		wanted = false
+		if C_Spell and C_Spell.GetSpellName then
+			for _, id in ipairs(candidates) do
+				local n = C_Spell.GetSpellName(id)
+				if n and n ~= "" then
+					wanted = n
+					break
+				end
+			end
+		end
+		-- false means "no ID resolved"; cache it so we only try once.
+		spellNameCache[cacheKey] = wanted
+	end
+
 	local i = 1
 	while true do
 		local name = GetSpellName(i, BOOKTYPE_SPELL)
 		if not name then break end
-		if name == "Disenchant" then return true end
+		if wanted and name == wanted then return i end
+		-- Fallback only when no candidate ID resolved to a name.
+		if not wanted and englishName and name == englishName then return i end
 		i = i + 1
 	end
-	return false
+	return nil
+end
+
+-- Disenchant: the Enchanting profession's own spell.
+local DISENCHANT_SPELL_IDS = { 13262 }
+-- Pick Lock: the Rogue ability.
+local LOCKPICK_SPELL_IDS = { 1804 }
+
+-- Check if player has Disenchant spell (i.e. has Enchanting profession)
+function BagFrame:HasDisenchant()
+	return FindSpellInBook("disenchant", DISENCHANT_SPELL_IDS, "Disenchant") ~= nil
 end
 
 -- Create disenchant button in footer
@@ -2034,29 +2106,12 @@ function BagFrame:HasThievesTools()
 end
 
 function BagFrame:HasLockpick()
-	local i = 1
-	while true do
-		local name = GetSpellName(i, BOOKTYPE_SPELL)
-		if not name then break end
-		if name == "Pick Lock" then
-			self._lockpickSpellIndex = i
-			return true
-		end
-		local tex = GetSpellTexture(i, BOOKTYPE_SPELL)
-		if tex then
-			local tl = string.lower(tex)
-			-- Known/likely Pick Lock icon paths in 1.12 / TurtleWoW.
-			if string.find(tl, "spell_nature_slow", 1, true)
-			or string.find(tl, "ability_rogue_pickpocket", 1, true)
-			or string.find(tl, "inv_misc_key_03", 1, true) then
-				self._lockpickSpellIndex = i
-				return true
-			end
-		end
-		i = i + 1
-	end
-	self._lockpickSpellIndex = nil
-	return false
+	-- Was: match the English "Pick Lock", then guess at three icon paths the
+	-- comment itself called "known/likely". Both the literal and the guesses
+	-- are gone -- the spellID resolves to the right localized name.
+	local idx = FindSpellInBook("lockpick", LOCKPICK_SPELL_IDS, "Pick Lock")
+	self._lockpickSpellIndex = idx
+	return idx ~= nil
 end
 
 function BagFrame:CreateLockpickFrame()
@@ -3333,6 +3388,14 @@ end
 -- to ensure it's available for all modules that need timers
 
 -- Hook bag container buttons to open Guda Bag View
+-- Re-hooking is expected: other UI addons (DragonflightReloaded, pfUI, ...)
+-- rebuild the bag buttons on PLAYER_ENTERING_WORLD, i.e. AFTER Guda's
+-- PLAYER_LOGIN pass, which drops Guda's OnClick. So this runs more than once.
+--
+-- It must therefore be IDEMPOTENT. Each button is tagged once hooked, and the
+-- original handler is remembered on the button itself. Without that, a second
+-- pass would capture Guda's own closure as `originalOnClick` and a right-click
+-- would recurse into Guda instead of reaching the stock handler.
 local function HookBagContainers()
 -- Hook the main bag container buttons (bags 1-4)
 	for i = 1, 4 do
@@ -3341,7 +3404,11 @@ local function HookBagContainers()
 
 		if button then
 			local bagID = i
-			local originalOnClick = button:GetScript("OnClick")
+			-- Keep the FIRST non-Guda handler we ever saw for this button.
+			if button._gudaOrigOnClick == nil then
+				button._gudaOrigOnClick = button:GetScript("OnClick") or false
+			end
+			local originalOnClick = button._gudaOrigOnClick or nil
 			button:SetScript("OnClick", function()
 				local mouseButton = arg1 or "LeftButton" -- Vanilla uses global arg1
 				if mouseButton == "LeftButton" then
@@ -3373,7 +3440,10 @@ local function HookBagContainers()
 	-- Also hook the backpack button
 	local backpackButton = getglobal("MainMenuBarBackpackButton")
 	if backpackButton then
-		local originalOnClick = backpackButton:GetScript("OnClick")
+		if backpackButton._gudaOrigOnClick == nil then
+			backpackButton._gudaOrigOnClick = backpackButton:GetScript("OnClick") or false
+		end
+		local originalOnClick = backpackButton._gudaOrigOnClick or nil
 		backpackButton:SetScript("OnClick", function()
 			local mouseButton = arg1 or "LeftButton" -- Vanilla uses global arg1
 			if mouseButton == "LeftButton" then
@@ -3391,7 +3461,10 @@ local function HookBagContainers()
 	-- Hook keyring button if it exists
 	local keyringButton = getglobal("KeyRingButton")
 	if keyringButton then
-		local originalOnClick = keyringButton:GetScript("OnClick")
+		if keyringButton._gudaOrigOnClick == nil then
+			keyringButton._gudaOrigOnClick = keyringButton:GetScript("OnClick") or false
+		end
+		local originalOnClick = keyringButton._gudaOrigOnClick or nil
 		keyringButton:SetScript("OnClick", function()
 			local mouseButton = arg1 or "LeftButton" -- Vanilla uses global arg1
 			if mouseButton == "LeftButton" then
@@ -3443,8 +3516,24 @@ local function ReplaceBagOpenFunctions()
 	end
 end
 
--- Hook to default bag opening
+-- Hook to default bag opening.
+--
+-- The global-function replacements below are ONE-TIME: re-running them would
+-- capture Guda's own replacement as `original...` and stack another wrapper on
+-- every call (PLAYER_ENTERING_WORLD fires on every zone change and instance
+-- load). Only the per-button hooks need repeating, and HookBagContainers is
+-- idempotent and called separately for that.
+local globalBagFunctionsHooked = false
+
 local function HookDefaultBags()
+	if globalBagFunctionsHooked then
+		-- Already replaced the globals; just re-apply the button hooks, which
+		-- another addon may have overwritten since.
+		HookBagContainers()
+		return
+	end
+	globalBagFunctionsHooked = true
+
 -- Override ToggleBackpack (if it exists)
 	if ToggleBackpack then
 		local originalToggleBackpack = ToggleBackpack
@@ -4162,8 +4251,23 @@ function BagFrame:Initialize()
 -- Hook default bag functions (with slight delay to ensure UI is loaded)
 	local frame = CreateFrame("Frame")
 	frame:RegisterEvent("PLAYER_LOGIN")
+	-- PLAYER_ENTERING_WORLD fires AFTER PLAYER_LOGIN, and it is where UI
+	-- replacement addons do their own bag setup: DragonflightReloaded rebuilds
+	-- MainMenuBarBackpackButton there (reparents it, replaces its textures),
+	-- which dropped Guda's OnClick -- the button then fell through to the stock
+	-- handler and opened the Blizzard bags, while the B keybind (which calls
+	-- Guda_ToggleBags directly) still worked. Re-hooking after that event puts
+	-- Guda's handler back. HookBagContainers is idempotent, so this is safe to
+	-- run repeatedly.
+	frame:RegisterEvent("PLAYER_ENTERING_WORLD")
 	frame:SetScript("OnEvent", function()
 		HookDefaultBags()
+
+		-- Run again a moment later: an addon that rebuilds the buttons during
+		-- its own PLAYER_ENTERING_WORLD handler may do so after ours, and
+		-- registration order between addons is not something we control.
+		Guda_ScheduleTimer(0.5, HookBagContainers)
+		Guda_ScheduleTimer(2.0, HookBagContainers)
 
 		-- Re-hook when character frame is opened (for safety)
 		local charFrame = getglobal("CharacterFrame")

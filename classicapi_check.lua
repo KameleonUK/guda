@@ -16,6 +16,7 @@ local REQUIRED = {
 	'C_Container.GetContainerItemCharges',
 	'C_Container.SwapItems',
 	'C_Container.MoveItem',
+	'C_Container.IsContainerItemOpenable',
 
 	-- Items
 	'C_Item.GetItemInfo',
@@ -25,6 +26,7 @@ local REQUIRED = {
 	'C_Item.IsItemDataCachedByID',
 	'C_Item.GetItemFamily',
 	'C_Item.GetItemSpell',
+	'C_Item.GetItemCount',
 
 	-- Player / usability
 	'C_PlayerInfo.CanUseItem',
@@ -32,6 +34,10 @@ local REQUIRED = {
 	-- New-item glow
 	'C_NewItems.IsNewItem',
 	'C_NewItems.RemoveNewItem',
+
+	-- Timers (Guda_ScheduleTimer is built on NewTimer; see Core/Utils.lua)
+	'C_Timer.NewTimer',
+	'C_Timer.NewTicker',
 
 	-- Quest log
 	'C_QuestLog.GetQuestIDForLogIndex',

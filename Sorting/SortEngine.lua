@@ -44,6 +44,7 @@ local pendingLockCount = 0
 local pendingLockSet = {}     -- bagID*1000+slot -> true (O(1) lookup)
 local waitingForLocks = false
 local onLocksCleared = nil    -- callback when all pending locks clear
+local lockTimeout = nil       -- cancel handle for the lock-wait safety timeout
 
 --===========================================================================
 -- Atomic moves
@@ -140,6 +141,12 @@ sortProcessFrame:SetScript("OnEvent", function()
 			waitingForLocks = false
 			local cb = onLocksCleared
 			onLocksCleared = nil
+			-- Locks cleared via the event: cancel the safety timeout so it
+			-- cannot fire into a later pass and ClearCursor() under it.
+			if lockTimeout then
+				lockTimeout:Cancel()
+				lockTimeout = nil
+			end
 			ClearPendingLocks()
 			cb()
 		end
@@ -169,8 +176,11 @@ local function WaitForLocksCleared(callback, timeout)
 	waitingForLocks = true
 	onLocksCleared = callback
 
-	-- Safety timeout: if locks don't clear via events, proceed anyway
-	Guda_ScheduleTimer(timeout or 2.0, function()
+	-- Safety timeout: if locks don't clear via events, proceed anyway.
+	-- Cancelled by the ITEM_LOCK_CHANGED handler when the locks do clear, so a
+	-- completed wait leaves no live timer. The waitingForLocks check stays as
+	-- defence in depth for a timer already mid-flight when Cancel lands.
+	lockTimeout = Guda_ScheduleTimer(timeout or 2.0, function()
 		if waitingForLocks then
 			addon:DebugSort("Lock wait timed out after %.1fs, proceeding anyway", timeout or 2.0)
 			waitingForLocks = false

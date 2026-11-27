@@ -307,34 +307,32 @@ function EquipmentSets:Initialize()
 
     -- Hook Outfitter's INIT event if available (fires after Outfitter finishes setup)
     -- This uses a frame to check periodically since OUTFITTER_INIT is a custom event
-    local initCheckFrame = CreateFrame("Frame")
-    initCheckFrame.elapsed = 0
-    initCheckFrame.checks = 0
-    initCheckFrame:SetScript("OnUpdate", function()
-        this.elapsed = this.elapsed + arg1
-        if this.elapsed < 1 then return end
-        this.elapsed = 0
-        this.checks = this.checks + 1
+    -- Poll once a second for 30 seconds, waiting for Outfitter to finish its
+    -- own setup (it has no public "ready" event we can register for).
+    --
+    -- Was a hand-rolled OnUpdate frame accumulating arg1 and counting its own
+    -- iterations. C_Timer.NewTicker does the interval and the iteration cap
+    -- itself, and the handle auto-cancels when the count is exhausted.
+    local checks = 0
+    C_Timer.NewTicker(1, function(ticker)
+        checks = checks + 1
 
-        -- Check if Outfitter became available
+        -- Outfitter became available: scan and stop polling.
         if not outfitterReady and (gOutfitter_Initialized or Outfitter_GetCategoryOrder) then
             outfitterReady = true
             HookOutfitterEvents()
             FullScan()
-            this:Hide()
+            ticker:Cancel()
             return
         end
 
-        -- Stop checking after 30 seconds
-        if this.checks > 30 then
-            this:Hide()
-            -- Do a final scan anyway in case addons loaded without events
+        -- Last iteration: final scan in case an addon loaded without events.
+        if checks >= 30 then
             if Outfitter_GetCategoryOrder or IsItemRackLoaded() then
                 FullScan()
             end
         end
-    end)
-    initCheckFrame:Show()
+    end, 30)
 
     -- Initial scan: PLAYER_LOGIN runs after PLAYER_ENTERING_WORLD and any
     -- ADDON_LOADED for addons that loaded before Guda, so the handlers
