@@ -6,6 +6,27 @@ Guda provides a modern, unified bag/bank experience with multi-character support
 
 ---
 
+## ⚠️ Requirements
+
+Guda **requires the [ClassicAPI](https://github.com/brues-code/ClassicAPI) client mod** (version 10705 or later).
+
+ClassicAPI is a DLL injected into the 1.12.1 client that backports modern API namespaces
+(`C_Container`, `C_Item`, `C_QuestLog`, and others). Guda uses these for item information instead of
+scraping tooltip text, which makes bag opening substantially faster and item categorisation correct
+regardless of client language.
+
+Without it, Guda will not load, and it will tell you why rather than failing silently:
+
+| Situation | What happens |
+|---|---|
+| ClassicAPI present and current | `Guda_ClassicAPI.toc` loads the full addon. |
+| ClassicAPI present but too old | `classicapi_check.lua` names the missing functions in chat and the addon disables itself cleanly. |
+| No ClassicAPI | The client reads the plain `Guda.toc` stub, which prints one line explaining the requirement. It declares no SavedVariables, so a client without the DLL never touches your saved data. |
+
+ClassicAPI picks the TOC, so you do not need to configure anything — install the folder as usual.
+
+---
+
 ## 📦 Features
 
 ### 🎒 Bag Management
@@ -90,6 +111,9 @@ Without the DLL, the addon works normally with single-account data only. No erro
 | `/guda sortbank` | Sort your bank (must be at bank) |
 | `/guda debug` | Toggle debug mode |
 | `/guda cleanup` | Remove characters not seen in 90 days |
+| `/guda perf` | Show performance stats and profiler timings |
+| `/guda scans` | Show tooltip scan counts and cache hit rates |
+| `/guda perfreset` | Reset performance stats, profiler and caches |
 | `/guda help` | Show help |
 
 ---

@@ -604,6 +604,19 @@
                         </Scripts>
                     </CheckButton>
 
+                    <!-- New Item Glow Checkbox -->
+                    <CheckButton name="Guda_SettingsPopup_NewItemGlowCheckbox" inherits="OptionsCheckButtonTemplate">
+                        <Anchors>
+                            <Anchor point="TOPLEFT" relativePoint="BOTTOMLEFT" relativeTo="Guda_SettingsPopup_QualityBorderOtherCheckbox">
+                                <Offset><AbsDimension x="0" y="-8"/></Offset>
+                            </Anchor>
+                        </Anchors>
+                        <Scripts>
+                            <OnLoad>Guda_SettingsPopup_NewItemGlowCheckbox_OnLoad(this)</OnLoad>
+                            <OnClick>Guda_SettingsPopup_NewItemGlowCheckbox_OnClick(this)</OnClick>
+                        </Scripts>
+                    </CheckButton>
+
                     <!-- Mark Unusable Items Checkbox -->
                     <CheckButton name="Guda_SettingsPopup_MarkUnusableCheckbox" inherits="OptionsCheckButtonTemplate">
                         <Anchors>
@@ -617,18 +630,7 @@
                         </Scripts>
                     </CheckButton>
 
-                    <!-- White Items as Junk Checkbox -->
-                    <CheckButton name="Guda_SettingsPopup_WhiteItemsJunkCheckbox" inherits="OptionsCheckButtonTemplate">
-                        <Anchors>
-                            <Anchor point="LEFT" relativePoint="RIGHT" relativeTo="Guda_SettingsPopup_MarkUnusableCheckbox">
-                                <Offset><AbsDimension x="200" y="0"/></Offset>
-                            </Anchor>
-                        </Anchors>
-                        <Scripts>
-                            <OnLoad>Guda_SettingsPopup_WhiteItemsJunkCheckbox_OnLoad(this)</OnLoad>
-                            <OnClick>Guda_SettingsPopup_WhiteItemsJunkCheckbox_OnClick(this)</OnClick>
-                        </Scripts>
-                    </CheckButton>
+                    <!-- (White Items as Junk checkbox removed.) -->
 
                     <!-- Mark Equipment Sets Checkbox -->
                     <CheckButton name="Guda_SettingsPopup_MarkEquipmentSetsCheckbox" inherits="OptionsCheckButtonTemplate">

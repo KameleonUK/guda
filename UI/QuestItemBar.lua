@@ -78,6 +78,19 @@ function QuestItemBar:CheckQuestItemUsable(bagID, slotID)
         itemData = addon.Modules.BagScanner:ScanSlot(bagID, slotID)
     end
 
+    -- Prefer the quest log: if this item belongs to a quest the player is
+    -- ACTIVELY on, that is definitive. The item-level checks below can only
+    -- say "this is a quest item" -- they cannot tell a live objective from
+    -- one left over after the quest was turned in or abandoned.
+    if addon.Modules.QuestLog and itemData and itemData.itemID then
+        local isActive, _, _, kind = addon.Modules.QuestLog:GetQuestForItem(itemData.itemID)
+        if isActive then
+            -- A "source" item (handed over on accept) is usable; an objective
+            -- item is a collectible, not something to click.
+            return true, false, (kind == "source")
+        end
+    end
+
     -- Use centralized ItemDetection
     if addon.Modules.ItemDetection and itemData then
         local props = addon.Modules.ItemDetection:GetItemProperties(itemData, bagID, slotID)

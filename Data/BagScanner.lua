@@ -31,6 +31,7 @@ local function ReleaseItemData(data)
     if data and table.getn(itemDataPool) < ITEM_DATA_POOL_MAX then
         -- Clear all fields for reuse
         data.link = nil
+        data.itemID = nil
         data.texture = nil
         data.count = nil
         data.quality = nil
@@ -41,6 +42,8 @@ local function ReleaseItemData(data)
         data.subclass = nil
         data.equipSlot = nil
         data.locked = nil
+        data.isBound = nil
+        data.hasNoValue = nil
         table.insert(itemDataPool, data)
     end
 end
@@ -163,6 +166,8 @@ end
 
 -- Scan a single bag
 function BagScanner:ScanBag(bagID)
+    addon.Perf:Begin("BagScanner.ScanBag")
+
     -- Determine bag type
     local bagType = addon.Modules.Utils:GetSpecializedBagType(bagID) or "regular"
 
@@ -174,64 +179,111 @@ function BagScanner:ScanBag(bagID)
     }
 
     if not addon.Modules.Utils:IsBagValid(bagID) then
+        addon.Perf:End("BagScanner.ScanBag")
         return bag
     end
 
     for slot = 1, bag.numSlots do
         local itemData = self:ScanSlot(bagID, slot)
         bag.slots[slot] = itemData
-
-        if not itemData then
-            bag.freeSlots = bag.freeSlots + 1
-        end
     end
 
+    -- Free slots come straight from the API rather than being derived by
+    -- counting nil results above. Keep the manual count as a fallback for
+    -- the keyring (-2), which GetContainerNumFreeSlots does not report on.
+    local free = C_Container.GetContainerNumFreeSlots(bagID)
+    if free then
+        bag.freeSlots = free
+    else
+        local counted = 0
+        for slot = 1, bag.numSlots do
+            if not bag.slots[slot] then counted = counted + 1 end
+        end
+        bag.freeSlots = counted
+    end
+
+    addon.Perf:End("BagScanner.ScanBag")
     return bag
 end
 
 -- Scan a single slot (uses item data pooling)
+--
+-- ClassicAPI: C_Container.GetContainerItemInfo returns a ContainerItemInfo
+-- table rather than vanilla's tuple, which collapses four separate per-slot
+-- operations into ONE call. Previously this function did:
+--   GetContainerItemInfo  (texture/count/locked/quality)
+--   GetContainerItemLink  (1.12 needs a second call for the link)
+--   Utils:GetItemInfo     (link -> name/type/class/...)
+--   ExtractItemID         (string.find on a link we already parsed)
+-- The table supplies itemID, hyperlink, quality, stackCount, isLocked and
+-- isBound directly. See PERF_BASELINE.md for the verified field list.
 function BagScanner:ScanSlot(bagID, slot)
     -- Validate parameters to prevent API errors
     if bagID == nil or slot == nil or slot < 1 then
         return nil
     end
 
-    local texture, itemCount, locked, quality, readable, lootable = GetContainerItemInfo(bagID, slot)
-
-    if not texture then
+    -- Returns nil for empty or out-of-range slots
+    local info = C_Container.GetContainerItemInfo(bagID, slot)
+    if not info then
         return nil
     end
 
-    -- In 1.12.1, must use GetContainerItemLink separately!
-    local itemLink = GetContainerItemLink(bagID, slot)
+    local itemLink = info.hyperlink
+    local itemID = info.itemID
 
-    -- Get item info
-    local name, link, itemQuality, iLevel, itemCategory, itemType, itemStackCount, itemSubType, itemTexture, itemEquipLoc, itemSellPrice
-    if itemLink then
-        name, link, itemQuality, iLevel, itemCategory, itemType, itemStackCount, itemSubType, itemTexture, itemEquipLoc, itemSellPrice = addon.Modules.Utils:GetItemInfo(itemLink)
+    -- Static item data comes from C_Item.GetItemInfo via GetItemInfoByID. Pass
+    -- the ITEM ID, never the link (GetItemInfo(link) returns nil on this
+    -- client; verified by /guda apiprobe, also noted in
+    -- Auctionator/AuctionatorCompat.lua).
+    --
+    -- Tuple positions are C_Item.GetItemInfo's -- see the ORDER table on
+    -- Utils:GetItemInfoByID. Note 4=itemLevel here, where the old stock tuple
+    -- had minLevel in that slot and no itemLevel at all; iLevel below is
+    -- therefore the real item level for the first time.
+    local name, iLevel, itemType, itemSubType, itemEquipLoc, classID, subclassID
+    if itemID then
+        local n, _, _, ilvl, _, typ, sub, _, equip, _, _, cid, scid =
+            addon.Modules.Utils:GetItemInfoByID(itemID)
+        name, iLevel, itemType, itemSubType, itemEquipLoc = n, ilvl, typ, sub, equip
+        classID, subclassID = cid, scid
     end
 
     -- Use pooled item data table instead of creating new one
     local itemData = AcquireItemData()
     itemData.link = itemLink
-    itemData.texture = texture
-    itemData.count = itemCount or 1
-    itemData.quality = quality or itemQuality or 0
-    itemData.name = name
+    itemData.itemID = itemID
+    itemData.texture = info.iconFileID
+    itemData.count = info.stackCount or 1
+    -- Quality now comes straight from the container info. Vanilla's tuple
+    -- quality was unreliable (UI/ItemButton.lua re-derived it from GetItemInfo
+    -- for exactly this reason); ClassicAPI's is authoritative.
+    itemData.quality = info.quality or 0
+    itemData.name = name or info.itemName
     itemData.iLevel = iLevel
+    -- class and type both carry the localized class name ("Weapon", "Armor",
+    -- "Consumable", "Quest"...). Neither tuple has a separate "category"
+    -- field: the stock global put itemType at 5 and itemSubType at 6, and
+    -- C_Item.GetItemInfo puts itemType at 6. Every consumer ORs class with
+    -- type anyway (CategoryManager.lua:890), so both read itemType.
     itemData.type = itemType
-    itemData.class = itemCategory
+    itemData.class = itemType
+    -- classID/subclassID are the locale-independent numeric equivalents, which
+    -- the string comparisons above cannot be on a non-enUS client.
+    itemData.classID = classID
+    itemData.subclassID = subclassID
     -- Override misclassified Quest items (e.g. Juju consumables) to Consumable
-    if itemCategory == "Quest" and itemLink and addon.Constants and addon.Constants.QUEST_CATEGORY_EXCLUSIONS then
-        local itemID = addon.Modules.Utils:ExtractItemID(itemLink)
-        if itemID and addon.Constants.QUEST_CATEGORY_EXCLUSIONS[itemID] then
+    if itemType == "Quest" and itemID and addon.Constants and addon.Constants.QUEST_CATEGORY_EXCLUSIONS then
+        if addon.Constants.QUEST_CATEGORY_EXCLUSIONS[itemID] then
             itemData.class = "Consumable"
             itemData.type = "Consumable"
         end
     end
     itemData.subclass = itemSubType
     itemData.equipSlot = itemEquipLoc
-    itemData.locked = locked
+    itemData.locked = info.isLocked
+    itemData.isBound = info.isBound
+    itemData.hasNoValue = info.hasNoValue
     return itemData
 end
 
@@ -240,11 +292,8 @@ function BagScanner:SaveToDatabase()
     local bagData = self:ScanBags()
     addon.Modules.DB:SaveBags(bagData)
     addon:Debug("Bag data saved to database")
-
-    -- Clear tooltip cache so counts update immediately
-    if addon.Modules.Tooltip and addon.Modules.Tooltip.ClearCache then
-        addon.Modules.Tooltip:ClearCache()
-    end
+    -- (No tooltip cache to clear: Tooltip:ClearCache was a no-op stub and has
+    -- been removed. Cross-character counts are read live from the DB.)
 end
 
 -- Initialize with event pending tracking

@@ -86,81 +86,14 @@ end
 -- Global click catcher for clearing search focus
 local clickCatcher = nil
 
---=====================================================
--- Deferred Usability Tint System
--- Prevents false positives when item data isn't fully loaded on bag open
--- Uses debouncing to handle rapid open/close safely
---=====================================================
-local usabilityCheckFrame = nil
-local USABILITY_CHECK_DELAY = 0.25 -- Delay before re-checking usability (seconds)
-
--- Cancel any pending deferred usability check
-local function CancelDeferredUsabilityCheck()
-    if usabilityCheckFrame then
-        usabilityCheckFrame:Hide()
-        usabilityCheckFrame.pending = false
-    end
-end
-
--- Update usability tints on all visible item buttons — cache-only.
--- Every SetBagItem tooltip scan on a cold item can block 50-500ms, so we
--- never trigger scans from the bag-open path. Tints appear for items
--- already cached; uncached items stay untinted until CacheWarmer fills
--- them in (its BagFrame hook triggers a re-sweep when done).
-function Guda_BagFrame_UpdateAllUsabilityTints()
-    if not Guda_BagFrame or not Guda_BagFrame:IsShown() then return end
-    if isFrameMoving then return end
-
-    for _, bagParent in pairs(bagParents) do
-        if bagParent and bagParent.itemButtons then
-            for button in pairs(bagParent.itemButtons) do
-                if button.hasItem and button:IsShown() and Guda_ItemButton_UpdateUsableTint then
-                    Guda_ItemButton_UpdateUsableTint(button, true)  -- cacheOnly
-                end
-            end
-        end
-    end
-end
-
-local UpdateAllUsabilityTints = Guda_BagFrame_UpdateAllUsabilityTints
-
--- Schedule a deferred usability check with debouncing
-local function ScheduleDeferredUsabilityCheck()
-    -- Create frame on first use
-    if not usabilityCheckFrame then
-        usabilityCheckFrame = CreateFrame("Frame")
-        usabilityCheckFrame:Hide()
-        usabilityCheckFrame.elapsed = 0
-        usabilityCheckFrame.pending = false
-        usabilityCheckFrame:SetScript("OnUpdate", function()
-            -- Hold the timer at its current elapsed value while the user is
-            -- dragging the frame. Resuming the countdown during a drag would
-            -- kick off ~80 synchronous tooltip scans right when the engine
-            -- is starved for cycles, producing a multi-second apparent freeze.
-            if isFrameMoving then return end
-            this.elapsed = this.elapsed + arg1
-            if this.elapsed >= USABILITY_CHECK_DELAY then
-                this:Hide()
-                this.pending = false
-                -- Only run if bag is still open.
-                -- Note: we intentionally do NOT ClearCache here. GetItemProperties
-                -- already refuses to cache partial-tooltip scans (tooltipLooksComplete
-                -- guard in ItemDetection), so rescanning naturally re-hits items
-                -- whose first scan was incomplete while leaving good cache entries
-                -- intact — wiping the cache would defeat CacheWarmer and force a
-                -- full ~80-item tooltip burst every open.
-                if Guda_BagFrame and Guda_BagFrame:IsShown() then
-                    UpdateAllUsabilityTints()
-                end
-            end
-        end)
-    end
-
-    -- Reset timer (debounce behavior)
-    usabilityCheckFrame.elapsed = 0
-    usabilityCheckFrame.pending = true
-    usabilityCheckFrame:Show()
-end
+-- NOTE: Guda_BagFrame_UpdateAllUsabilityTints used to live here -- a sweep over
+-- every visible button, driven by a 250ms-debounced OnUpdate frame and later by
+-- CacheWarmer's completion marker. It existed because deciding "can the player
+-- use this item" meant a tooltip scan that could block 50-500ms per uncached
+-- item, so the layout path tinted cache-only and this filled in the rest.
+--
+-- ItemDetection:IsUnusable is now a direct C_PlayerInfo.CanUseItem call, so
+-- buttons are tinted inline as they are built and there is nothing to sweep.
 
 -- Get player race icon path (using racial ability icons)
 function Guda_GetPlayerRaceIcon()
@@ -257,11 +190,9 @@ function Guda_BagFrame_OnShow(self)
 		Guda_ApplyBackgroundTransparency()
 	end
 
+	-- Update() now tints usability inline (C_PlayerInfo.CanUseItem is cheap),
+	-- so the deferred post-open usability pass that used to run here is gone.
 	BagFrame:Update()
-
-	-- Schedule deferred usability check to fix false positives from uncached item data
-	-- This runs after a short delay when item info is fully loaded by the WoW client
-	ScheduleDeferredUsabilityCheck()
 end
 
 -- OnHide
@@ -293,8 +224,8 @@ function Guda_BagFrame_OnHide(self)
         throttleFrame:Hide()
     end
 
-    -- Cancel any pending deferred usability check (debounce safety)
-    CancelDeferredUsabilityCheck()
+    -- (No deferred usability check to cancel any more -- tints are applied
+    -- inline during Update.)
 
     -- Clear recently emptied slots tracking (reset placeholders)
     BagFrame:ClearRecentlyEmptiedSlots()
@@ -379,7 +310,10 @@ function BagFrame:UpdateSingleSlot(bagID, slotID, passedButton)
         if idStr then itemID = tonumber(idStr) end
 
         if itemID then
-            local name, link, quality, iLevel, _, itemType, stackCount, subType, _, equipLoc = GetItemInfo(itemID)
+            -- C_Item.GetItemInfo order via GetItemInfoByID; see the ORDER
+            -- table on Utils:GetItemInfoByID.
+            local name, link, quality, iLevel, _, itemType, subType, stackCount, equipLoc =
+                addon.Modules.Utils:GetItemInfoByID(itemID)
             itemData = {
                 link = itemLink,
                 texture = texture,
@@ -831,7 +765,15 @@ function BagFrame:ScheduleUpdate()
 end
 
 -- Update display
+-- Instrumented wrapper: the implementation has several early returns, so wrap
+-- rather than trying to close the profiler span at each exit. Returns nothing.
 function BagFrame:Update()
+	addon.Perf:Begin("BagFrame.Update")
+	self:UpdateInner()
+	addon.Perf:End("BagFrame.Update")
+end
+
+function BagFrame:UpdateInner()
 	if not Guda_BagFrame:IsShown() then
 		return
 	end
@@ -2281,8 +2223,8 @@ local function BeginFrameMove()
 	local bagFrame = getglobal("Guda_BagFrame")
 	if not bagFrame then return end
 	isFrameMoving = true
-	-- Pause the background work queue (CacheWarmer tooltip scans etc.) so it
-	-- doesn't eat 100ms per render frame and kill drag FPS.
+	-- Pause the background work queue so it doesn't compete for frame time and
+	-- hurt drag FPS.
 	if addon.Modules.Utils and addon.Modules.Utils.PauseWorkQueue then
 		addon.Modules.Utils:PauseWorkQueue()
 	end
@@ -3238,7 +3180,9 @@ function Guda_BagFrame_MergeStacks()
 					itemID = tonumber(itemID)
 					
 					if itemID then
-						local _, _, _, _, _, _, itemStackCount = GetItemInfo(itemID)
+						-- 8 = stackCount in C_Item.GetItemInfo order (7 in the stock
+						-- global; see the ORDER table on Utils:GetItemInfoByID).
+						local _, _, _, _, _, _, _, itemStackCount = addon.Modules.Utils:GetItemInfoByID(itemID)
 						local maxStack = tonumber(itemStackCount) or 1
 						
 						-- Only track items that can stack and aren't full
@@ -4376,6 +4320,15 @@ function BagFrame:Initialize()
      end
  end, "BagFrame")
 
+ -- Update "new item" glows once C_NewItems finishes its own async rescan
+ addon.Modules.Events:Register("BAG_NEW_ITEMS_UPDATED", function()
+     if not currentViewChar then
+         if BagFrame.RefreshNewItemGlows then
+             BagFrame:RefreshNewItemGlows()
+         end
+     end
+ end, "BagFrame")
+
 	-- Update on money changes
 	addon.Modules.Events:OnMoneyChanged(function()
 		BagFrame:UpdateMoney()
@@ -4471,8 +4424,17 @@ function BagFrame:Initialize()
 					idx = idx + 1
 					local item = junkItems[idx]
 					if item then
-						local link = GetContainerItemLink(item.bag, item.slot)
-						if link and string.find(link, "|cff9d9d9d") then
+						-- Re-check quality from the container record rather than
+						-- grepping the link for the grey colour code: a link
+						-- that another addon has restyled, or a server-modified
+						-- link, has no "|cff9d9d9d" and was silently skipped.
+						local info = C_Container.GetContainerItemInfo(item.bag, item.slot)
+						local isGrey = info and tonumber(info.quality) == 0
+						-- hasNoValue means the vendor will not buy it, so
+						-- UseContainerItem is a wasted call that used to still
+						-- increment soldCount.
+						local sellable = info and not info.hasNoValue
+						if isGrey and sellable then
 							UseContainerItem(item.bag, item.slot)
 							soldCount = soldCount + 1
 						end
@@ -4532,6 +4494,27 @@ function BagFrame:RefreshCooldowns()
             for button in pairs(bagParent.itemButtons) do
                 if button and button.hasItem and button:IsShown() and Guda_ItemButton_UpdateCooldown then
                     Guda_ItemButton_UpdateCooldown(button)
+                end
+            end
+        end
+    end
+end
+
+-- Re-check the "new item" glow on all visible bag buttons. C_NewItems' own
+-- rescan runs asynchronously relative to BAG_UPDATE (see BAG_NEW_ITEMS_UPDATED
+-- registration below) - a just-looted item's IsNewItem() can still read false
+-- when the normal BAG_UPDATE-driven slot refresh runs, and only flips true
+-- once that separate event fires. Bags only (0-4); C_NewItems doesn't track bank.
+function BagFrame:RefreshNewItemGlows()
+    if not Guda_BagFrame:IsShown() then return end
+    if currentViewChar then return end
+
+    for _, bagParent in pairs(bagParents) do
+        if bagParent and bagParent.itemButtons then
+            for button in pairs(bagParent.itemButtons) do
+                if button and button.hasItem and button:IsShown()
+                    and button.bagID and button.bagID >= 0 and button.bagID <= 4 then
+                    self:UpdateSingleSlot(button.bagID, button.slotID, button)
                 end
             end
         end

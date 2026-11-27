@@ -129,11 +129,24 @@ function BankScanner:GetBankData()
                     if item then cacheItems = cacheItems + 1 end
                 end
             end
-            -- Check actual API state
+            -- Check actual API state.
+            -- ClassicAPI: derive the occupied count from the free-slot count
+            -- instead of probing every slot. This loop runs on EVERY
+            -- GetBankData() call, so walking ~150 bank slots to compare two
+            -- integers was the single most wasteful read in the addon.
             local numSlots = GetContainerNumSlots(bagID) or 0
-            for slot = 1, numSlots do
-                local texture = GetContainerItemInfo(bagID, slot)
-                if texture then realItems = realItems + 1 end
+            local freeSlots = C_Container.GetContainerNumFreeSlots(bagID)
+            if freeSlots then
+                realItems = numSlots - freeSlots
+            else
+                -- Bank main bag (-1) may not report free slots; fall back.
+                -- (GetContainerItemInfo returns nil for an empty slot. Using it
+                -- rather than HasContainerItem because this probe verified it.)
+                for slot = 1, numSlots do
+                    if C_Container.GetContainerItemInfo(bagID, slot) then
+                        realItems = realItems + 1
+                    end
+                end
             end
             if realItems > cacheItems then
                 -- Items were ADDED to bank - need full rescan to show them

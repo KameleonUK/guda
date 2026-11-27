@@ -1,12 +1,43 @@
 -- Guda - Turtle WoW Bag Addon
 -- Core initialization
 
+-- Hard requirement gate: bail out before the namespace, any frame, or any
+-- event handler is created if the ClassicAPI DLL is missing or too old.
+--
+-- Three things can disable the addon, in order of how early they fire:
+--   1. A client without ClassicAPI reads the plain Guda.toc, which loads only
+--      classicapi_required.lua and none of these files.
+--   2. classicapi_check.lua (first file in Guda_ClassicAPI.toc) tests every
+--      ClassicAPI function this build calls and sets GUDA_CLASSICAPI_MISSING
+--      naming the ones absent. That is the precise answer for an old DLL.
+--   3. This version floor, as a coarse backstop for a DLL old enough that the
+--      functions exist but behave differently.
+-- All three converge on addon.APIMissing, which Main:Initialize() checks.
+-- https://github.com/brues-code/ClassicAPI
+if GUDA_CLASSICAPI_MISSING or not CLASSIC_API_VERSION or CLASSIC_API_VERSION < 10705 then
+    if not GUDA_CLASSICAPI_MISSING then
+        -- classicapi_check.lua stays silent when every function resolves, so
+        -- only the version floor has anything left to report here.
+        DEFAULT_CHAT_FRAME:AddMessage(
+            "|cffff2020Guda:|r ClassicAPI not detected (requires version 10705 or later). Addon not loaded.")
+    end
+    -- The remaining files in the .toc still load and every one of them starts
+    -- with "local addon = Guda", so leave a stub behind rather than nil. It
+    -- carries APIMissing, which Main.lua checks to skip Initialize() entirely.
+    -- Modules is present because module files index into it at load time.
+    Guda = { APIMissing = true, Modules = {}, Constants = {} }
+    return
+end
+
 -- Create addon namespace
 Guda = {}
 local addon = Guda
 
 -- Version info
-addon.VERSION = "1.0.0"
+-- Keep in sync with ## Version in Guda.toc and Guda_ClassicAPI.toc.
+-- This is what the login message prints; it had drifted to 1.0.0 while the
+-- TOCs were at 2.3.2.
+addon.VERSION = "2.4.0"
 addon.BUILD = "TurtleWoW-1.12.1"
 
 -- Debug flag

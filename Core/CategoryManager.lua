@@ -14,9 +14,15 @@ local categoryCache = {}
 local cacheHits = 0
 local cacheMisses = 0
 
+-- Memoised priority-sorted category list, built lazily in
+-- GetCategoriesByPriority further down. Declared here so ClearCache can drop
+-- it -- category definitions changing is exactly when both caches go stale.
+local sortedCategoriesCache = nil
+
 -- Clear the category cache (call when categories change or on full refresh)
 function CategoryManager:ClearCache()
     categoryCache = {}
+    sortedCategoriesCache = nil
     cacheHits = 0
     cacheMisses = 0
     addon:Debug("CategoryManager cache cleared")
@@ -864,6 +870,10 @@ end
 -- Reset all categories to defaults
 function CategoryManager:ResetToDefaults()
     Guda_CharDB.categories = self:GetDefaultCategories()
+    -- Writes Guda_CharDB.categories directly rather than via SaveCategories,
+    -- so clear the caches explicitly. Matters more now that
+    -- GetCategoriesByPriority memoises the sorted definition list.
+    self:ClearCache()
     addon:Debug("CategoryManager: Reset to default categories")
 end
 
@@ -1039,7 +1049,22 @@ function CategoryManager:EvaluateCategoryRules(categoryDef, itemData, bagID, slo
 end
 
 -- Get sorted categories by priority (highest first)
+--
+-- Memoised. This is called from CategorizeItem on EVERY cache miss, and it
+-- previously rebuilt and table.sort-ed the full category list each time --
+-- ~75 allocations plus 75 sorts on a cold bag-open, to produce an identical
+-- result every time. The category set only changes when definitions are
+-- edited, which already routes through ClearCache().
+--
+-- sortedCategoriesCache is declared at the top of this file, next to
+-- categoryCache, so ClearCache can reach it. Do NOT redeclare it here: a
+-- second local would shadow the upvalue and silently defeat invalidation.
+
 function CategoryManager:GetCategoriesByPriority()
+    if sortedCategoriesCache then
+        return sortedCategoriesCache
+    end
+
     local cats = self:GetCategories()
     local sorted = {}
 
@@ -1053,23 +1078,28 @@ function CategoryManager:GetCategoriesByPriority()
         return (a.def.priority or 0) > (b.def.priority or 0)
     end)
 
+    sortedCategoriesCache = sorted
     return sorted
 end
 
--- Cache-only variant. Returns the cached category id if present, or nil.
--- Used by the bag-open layout path so it never triggers cold-cache rule
--- evaluation (which can cascade into tooltip scans per item). CacheWarmer
--- populates the cache in the background; bags re-layout once warmup finishes.
-function CategoryManager:CategorizeItemCached(itemData, isOtherChar)
-    if not itemData or not itemData.link then return nil end
-    local cacheKey = GetCacheKey(itemData.link, isOtherChar)
-    if not cacheKey then return nil end
-    return categoryCache[cacheKey]
-end
+-- NOTE: CategorizeItemCached was removed here. It was a cache-only variant the
+-- bag-open layout path used so it never triggered cold-cache rule evaluation,
+-- which could cascade into a tooltip scan per item; CacheWarmer populated the
+-- cache in the background and bags re-layouted once warmup finished. Rule
+-- evaluation no longer scans tooltips, so callers just use CategorizeItem.
 
 -- Categorize an item using the rule engine
 -- Returns category ID or "Miscellaneous" as fallback
+-- Instrumented wrapper: the implementation has several early returns, so wrap
+-- rather than trying to close the profiler span at each exit.
 function CategoryManager:CategorizeItem(itemData, bagID, slotID, isOtherChar)
+    addon.Perf:Begin("CategoryManager.CategorizeItem")
+    local category = self:CategorizeItemInner(itemData, bagID, slotID, isOtherChar)
+    addon.Perf:End("CategoryManager.CategorizeItem")
+    return category
+end
+
+function CategoryManager:CategorizeItemInner(itemData, bagID, slotID, isOtherChar)
     -- Check cache first
     local cacheKey = GetCacheKey(itemData and itemData.link, isOtherChar)
     if cacheKey and categoryCache[cacheKey] then
@@ -1097,9 +1127,15 @@ function CategoryManager:CategorizeItem(itemData, bagID, slotID, isOtherChar)
     end
 
     -- Check item overrides first (flat map: itemID -> categoryId)
+    -- Prefer the itemID that BagScanner/ItemButton already put on itemData
+    -- (it comes free from C_Container.GetContainerItemInfo); only fall back to
+    -- parsing the link for callers that build itemData by hand.
     local itemID
-    if itemData and itemData.link then
-        itemID = addon.Modules.Utils:ExtractItemID(itemData.link)
+    if itemData then
+        itemID = itemData.itemID
+        if not itemID and itemData.link then
+            itemID = addon.Modules.Utils:ExtractItemID(itemData.link)
+        end
         if itemID then
             local cats = self:GetCategories()
             if cats.itemOverrides then
@@ -1328,6 +1364,10 @@ function CategoryManager:RemoveItemOverride(itemID)
     local cats = self:GetCategories()
     if cats.itemOverrides then
         cats.itemOverrides[itemID] = nil
+        -- Mutates the override map in place rather than via SaveCategories,
+        -- so the cached per-item result for this itemID would otherwise
+        -- survive and keep returning the removed override.
+        self:ClearCache()
     end
 end
 

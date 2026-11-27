@@ -12,7 +12,6 @@ addon.Modules.ItemDetection = ItemDetection
 -- Caches tooltip scan results to avoid repeated scans
 --=====================================================
 local detectionCache = {}
-local chargesCache = {}  -- Keyed by "bagID:slotID" (charges vary per-slot, not per-link)
 local cacheHits = 0
 local cacheMisses = 0
 
@@ -20,7 +19,6 @@ local cacheMisses = 0
 -- For simple item moves, use InvalidateItem() or don't invalidate at all
 function ItemDetection:ClearCache()
     detectionCache = {}
-    chargesCache = {}
     cacheHits = 0
     cacheMisses = 0
 end
@@ -77,7 +75,7 @@ end
 --=====================================================
 
 -- Scan tooltip and return all text lines
-local function ScanTooltipLines(bagID, slotID, itemLink)
+local function ScanTooltipLinesInner(bagID, slotID, itemLink)
     -- Use shared tooltip from Utils module
     local tooltip, tooltipName = addon.Modules.Utils:GetScanTooltip()
 
@@ -155,21 +153,124 @@ local function ScanTooltipLines(bagID, slotID, itemLink)
     return lines
 end
 
+-- Instrumented wrapper. ScanTooltipLinesInner has several early returns, so
+-- wrapping is safer than trying to close the span at each exit.
+--
+-- This is THE function the ClassicAPI migration is meant to eliminate: its call
+-- count on a cold bag-open is the headline number for Stages 1-2 (see /guda perf).
+local function ScanTooltipLines(bagID, slotID, itemLink)
+    addon.Perf:Begin("ItemDetection.ScanTooltipLines")
+    local lines = ScanTooltipLinesInner(bagID, slotID, itemLink)
+    addon.Perf:End("ItemDetection.ScanTooltipLines")
+    return lines
+end
+
 --=====================================================
 -- Core Detection Functions
 --=====================================================
 
--- Check if item is a permanent enchant (enchanting scroll/vellum)
-local function DetectPermanentEnchant(lines)
-    for _, line in ipairs(lines) do
-        if string.find(line.leftLower, "permanently") then
-            return true
+-- Fetch the client's cached item record, or nil if it hasn't arrived yet.
+--
+-- Inventory items are populated by the engine's natural prefetch before
+-- PLAYER_ENTERING_WORLD returns (see docs/ClassicAPI.md), so for bag/bank
+-- contents this is effectively always a hit. Quest rewards and freshly looted
+-- items are the exception; RequestLoadItemDataByID is fire-and-forget and
+-- cannot fill the cache for the current frame, so callers must tolerate nil.
+local function ItemRecord(itemData)
+    local itemID = itemData and (itemData.itemID
+                   or (itemData.link and addon.Modules.Utils:ExtractItemID(itemData.link)))
+    if not itemID then return nil end
+
+    local data = C_Item.GetItemDataByID(itemID)
+    if not data and C_Item.RequestLoadItemDataByID then
+        -- Not cached; ask for it. ITEM_DATA_LOAD_RESULT fires when it lands.
+        C_Item.RequestLoadItemDataByID(itemID)
+    end
+    return data
+end
+
+-- Does the item have an activatable on-use effect?
+--
+-- ClassicAPI: useSpellID is the spellID of the first spell slot with
+-- trigger == 0 (ON_USE) -- the same value C_Item.GetItemSpell returns.
+--
+-- Replaces an RGB heuristic that asked whether a tooltip line was "yellowish
+-- or greenish" AND contained the substring "use:". That guessed at what the
+-- client already knows, broke on any non-enUS client, and broke again if a UI
+-- addon restyled tooltip text.
+--
+-- Returns nil when the record isn't cached, so callers can fall back.
+local function DetectQuestUsableFromAPI(itemData)
+    local data = ItemRecord(itemData)
+    if not data then return nil end
+    return data.useSpellID ~= nil
+end
+
+-- Is this a permanent enchant (enchanting scroll / vellum)?
+--
+-- Recipes and enchant scrolls carry their spell with trigger 6 (LEARN_SPELL)
+-- rather than 0 (ON_USE), so useSpellID alone does not surface them -- the
+-- spells table has to be walked. Replaces matching the word "permanently".
+--
+-- Returns nil when the record isn't cached.
+local function DetectPermanentEnchantFromAPI(itemData)
+    local data = ItemRecord(itemData)
+    if not data then return nil end
+
+    if type(data.spells) == "table" then
+        for _, s in pairs(data.spells) do
+            -- trigger 6 == LEARN_SPELL (see docs/ClassicAPI.md spell trigger table)
+            if type(s) == "table" and s.trigger == 6 then
+                return true
+            end
         end
     end
     return false
 end
 
--- Check if item is a quest item and/or quest starter
+-- Resolve an itemID from itemData without re-parsing the link when possible.
+local function ItemIDOf(itemData)
+    if not itemData then return nil end
+    if itemData.itemID then return itemData.itemID end
+    if itemData.link then
+        return addon.Modules.Utils:ExtractItemID(itemData.link)
+    end
+    return nil
+end
+
+-- Check if item is a quest item and/or quest starter.
+--
+-- ClassicAPI: C_Item.GetItemDataByID exposes the client's own item record, so
+-- both questions are answered exactly rather than inferred from tooltip text:
+--   bindType == 4    -> quest item      (m_bonding, 0=none 1=BoP 2=BoE 3=BoU 4=Quest)
+--   startQuest ~= 0  -> begins a quest  (the Quest.dbc row it starts)
+--
+-- This replaces localized string matching for "quest item", "begins a quest",
+-- "starts a quest" and "quest starter" -- which only ever worked on enUS
+-- clients -- plus the hand-maintained QUEST_CATEGORY_EXCLUSIONS list, which
+-- existed solely to suppress items GetItemInfo misfiled as class "Quest".
+--
+-- Returns nil,nil when the item is not cached yet, so the caller can fall back
+-- rather than treat "unknown" as "not a quest item".
+local function DetectQuestItemFromAPI(itemData)
+    local itemID = ItemIDOf(itemData)
+    if not itemID then return nil, nil end
+
+    local data = C_Item.GetItemDataByID(itemID)
+    if not data then
+        -- Not cached. Ask for it; a later refresh will get the real answer.
+        if C_Item.RequestLoadItemDataByID then
+            C_Item.RequestLoadItemDataByID(itemID)
+        end
+        return nil, nil
+    end
+
+    local isQuestStarter = (data.startQuest or 0) ~= 0
+    local isQuestItem = (data.bindType == 4) or isQuestStarter
+    return isQuestItem, isQuestStarter
+end
+
+-- Tooltip fallback, used only when the item record is not cached yet.
 local function DetectQuestItem(lines, itemData)
     local isQuestItem = false
     local isQuestStarter = false
@@ -212,91 +313,31 @@ local function DetectQuestItem(lines, itemData)
     return isQuestItem, isQuestStarter
 end
 
--- Check if item is junk (gray or white equippable without special properties)
-local function DetectJunk(lines, itemData)
+-- Check if item is junk (poor quality).
+--
+-- Quality now comes from C_Container.GetContainerItemInfo, which is
+-- authoritative, so this is a plain comparison.
+--
+-- The "White Items as Junk" option and its implementation were removed here.
+-- That branch treated white weapons/armor as junk unless they looked special,
+-- and decided "special" by scanning the tooltip for yellow "Use:"/"Equip:"
+-- lines or any green text -- the last tooltip scan in this file. It also
+-- carried a pile of English substring tests ("trinket", "ring", "neck",
+-- "mining pick", "skinning knife", "fishing pole", "gnomish army knife")
+-- which, like every other string heuristic in this addon, only worked on enUS
+-- clients. It defaulted to off.
+local function DetectJunk(itemData)
     if not itemData then return false end
 
-    -- Ensure quality is a number
     local quality = tonumber(itemData.quality)
-    local itemClass = itemData.class or ""
-    local itemSubclass = itemData.subclass or ""
-    local itemName = itemData.name or ""
-    local itemLink = itemData.link or ""
-
-    -- Gray items are always junk
-    -- Check quality value OR link color (gray = |cff9d9d9d)
     if quality == 0 then
         return true
     end
 
-    -- Fallback: check link color for gray items
-    if itemLink and string.find(itemLink, "|cff9d9d9d") then
-        return true
-    end
-
-    -- If quality is still nil, try to determine from link color
-    if quality == nil then
-        if string.find(itemLink, "|cffffffff") then
-            quality = 1  -- White
-        else
-            return false  -- Unknown quality, don't mark as junk
-        end
-    end
-
-    -- White equippable items might be junk (only if whiteItemsJunk setting is enabled)
-    local whiteItemsJunk = false
-    if addon and addon.Modules and addon.Modules.DB then
-        whiteItemsJunk = addon.Modules.DB:GetSetting("whiteItemsJunk")
-    end
-    if quality == 1 and whiteItemsJunk and (itemClass == "Weapon" or itemClass == "Armor") then
-        -- Exclusions: trinkets, rings, necklaces, tabards, shirts
-        local subLower = string.lower(itemSubclass)
-        if string.find(subLower, "trinket") or
-           string.find(subLower, "ring") or
-           string.find(subLower, "neck") or
-           string.find(subLower, "tabard") or
-           string.find(subLower, "shirt") then
-            return false
-        end
-
-        -- Check for profession tools by common names
-        local nameLower = string.lower(itemName)
-        if string.find(nameLower, "mining pick") or
-           string.find(nameLower, "skinning knife") or
-           string.find(nameLower, "blacksmith hammer") or
-           string.find(nameLower, "fishing pole") or
-           string.find(nameLower, "gnomish army knife") then
-            return false
-        end
-
-        -- Check for profession tool subtype
-        if string.find(subLower, "fishing pole") or
-           string.find(subLower, "mining pick") or
-           string.find(subLower, "skinning knife") then
-            return false
-        end
-
-        -- Check tooltip for special text (Use:, Equip:, green text)
-        for _, line in ipairs(lines) do
-            local text = line.leftLower
-
-            -- Yellow text (Use:, Equip:)
-            if line.r and line.g and line.b then
-                local isYellow = (line.r > 0.9 and line.g > 0.75 and line.b < 0.2)
-                local isGreen = (line.r < 0.2 and line.g > 0.9 and line.b < 0.2)
-
-                if isYellow and (string.find(text, "use:") or string.find(text, "equip:")) then
-                    return false
-                end
-
-                if isGreen then
-                    return false
-                end
-            end
-        end
-
-        -- White equippable without special properties = junk
-        return true
+    -- Fallback for callers that supply a link but no resolved quality
+    -- (gray = |cff9d9d9d).
+    if quality == nil and itemData.link then
+        return string.find(itemData.link, "|cff9d9d9d") ~= nil
     end
 
     return false
@@ -342,123 +383,19 @@ function ItemDetection:DebugTooltip(bagID, slotID)
     addon:Print("=== End Tooltip Debug ===")
 end
 
--- Durability pattern for filtering out broken item red text
-local durabilityPattern = DURABILITY_TEMPLATE and string.gsub(DURABILITY_TEMPLATE, "%%d", "%%d+") or nil
-
--- Check if text color is red (unusable requirement)
-local function IsRedColor(r, g, b)
-    if not r or not g or not b then return false end
-    -- RED_FONT_COLOR is typically (1.0, 0.1, 0.1)
-    local dr = math.abs(r - 1.0)
-    local dg = math.abs(g - 0.125)
-    local db = math.abs(b - 0.125)
-    return (dr < 0.15 and dg < 0.15 and db < 0.15)
-end
-
--- Check if red text is a legitimate requirement (not just loading state or flavor text)
--- Returns true if text appears to be an actual unmet requirement
-local function IsRequirementText(text)
-    if not text or text == "" then return false end
-    local lower = string.lower(text)
-
-    -- Known requirement patterns in vanilla WoW
-    if string.find(lower, "requires") then return true end      -- "Requires Level 60", "Requires Class:", etc.
-    if string.find(lower, "require") then return true end       -- Alternate forms
-    if string.find(lower, "classes:") then return true end      -- "Classes: Warrior, Paladin"
-    if string.find(lower, "races:") then return true end        -- "Races: Dwarf, Gnome"
-    if string.find(lower, "level %d") then return true end      -- "Level 60" (without Requires)
-    if string.find(lower, "skill:") then return true end        -- Profession requirements
-    if string.find(lower, "reputation") then return true end    -- Reputation requirements
-    if string.find(lower, "riding") then return true end        -- Riding skill
-    if string.find(lower, "already known") then return true end -- Recipe already known
-
-    -- Class names (when shown in red, indicates class restriction)
-    if string.find(lower, "warrior") then return true end
-    if string.find(lower, "paladin") then return true end
-    if string.find(lower, "hunter") then return true end
-    if string.find(lower, "rogue") then return true end
-    if string.find(lower, "priest") then return true end
-    if string.find(lower, "shaman") then return true end
-    if string.find(lower, "mage") then return true end
-    if string.find(lower, "warlock") then return true end
-    if string.find(lower, "druid") then return true end
-
-    -- Race names (when shown in red, indicates race restriction)
-    if string.find(lower, "human") then return true end
-    if string.find(lower, "dwarf") then return true end
-    if string.find(lower, "night elf") then return true end
-    if string.find(lower, "gnome") then return true end
-    if string.find(lower, "orc") then return true end
-    if string.find(lower, "undead") then return true end
-    if string.find(lower, "tauren") then return true end
-    if string.find(lower, "troll") then return true end
-    if string.find(lower, "goblin") then return true end        -- Turtle WoW
-    if string.find(lower, "high elf") then return true end      -- Turtle WoW
-
-    return false
-end
-
--- Check if item is unusable (has red text indicating unmet requirements)
--- Excludes: durability lines, item name (line 1), non-requirement text
-local function DetectUnusable(lines)
-    local numLines = table.getn(lines)
-
-    -- If tooltip has very few lines, data might not be loaded - be conservative
-    if numLines < 2 then
-        return false
-    end
-
-    -- Start from line 2 to skip the item name (line 1)
-    -- Item names can appear red when data isn't fully loaded
-    for i = 2, numLines do
-        local line = lines[i]
-        if line and line.r and line.g and line.b then
-            -- Check for red text (requirements not met)
-            local isRed = IsRedColor(line.r, line.g, line.b) or
-                          (line.r > 0.85 and line.g < 0.3 and line.b < 0.3)
-
-            if isRed then
-                local text = line.left or ""
-
-                -- Ignore durability lines (broken items)
-                if durabilityPattern and string.find(text, durabilityPattern) then
-                    -- skip durability
-                -- Only count as unusable if text looks like a requirement
-                elseif IsRequirementText(text) then
-                    return true
-                end
-                -- If red but not a requirement pattern, ignore it (might be flavor text or loading state)
-            end
-        end
-
-        -- Also check right column (some requirements appear there, like "Warrior" class)
-        if line and line.rightR and line.rightG and line.rightB then
-            local isRed = IsRedColor(line.rightR, line.rightG, line.rightB) or
-                          (line.rightR > 0.85 and line.rightG < 0.3 and line.rightB < 0.3)
-
-            if isRed then
-                local text = line.right or ""
-                if durabilityPattern and string.find(text, durabilityPattern) then
-                    -- skip durability
-                elseif IsRequirementText(text) then
-                    return true
-                end
-            end
-        end
-    end
-    return false
-end
-
--- Detect item charges (e.g. "5 Charges" on Wizard Oil, Mana Oil, etc.)
-local function DetectCharges(lines)
-    for _, line in ipairs(lines) do
-        local _, _, num = string.find(line.leftLower, "^(%d+) charges?$")
-        if num then
-            return tonumber(num)
-        end
-    end
-    return nil
-end
+-- NOTE: DetectUnusable / IsRequirementText / IsRedColor and the
+-- DURABILITY_TEMPLATE regex used to live here (~100 lines).
+--
+-- They reconstructed "does the player meet this item's requirements" by
+-- scanning the tooltip, reading GetTextColor() on every line, testing whether
+-- the RGB was "red enough", and then string-matching the text against every
+-- English class and race name to distinguish a real requirement from red
+-- flavour text. It was locale-broken by construction (non-enUS clients matched
+-- nothing and reported everything usable) and could not detect armor
+-- proficiency restrictions at all.
+--
+-- C_PlayerInfo.CanUseItem answers the question directly. See
+-- ItemDetection:IsUnusable below.
 
 --=====================================================
 -- Public API - Cached Detection
@@ -488,31 +425,60 @@ function ItemDetection:GetItemProperties(itemData, bagID, slotID)
     end
     cacheMisses = cacheMisses + 1
 
-    -- Scan tooltip once
-    local lines = ScanTooltipLines(bagID, slotID, itemLink)
-    local numLines = table.getn(lines)
-
-    -- Debug: log if tooltip scan failed
-    if numLines == 0 and addon.DEBUG then
-        addon:Debug("ItemDetection: No tooltip lines for %s (bag=%s, slot=%s)",
-            tostring(itemData.name or itemLink), tostring(bagID), tostring(slotID))
+    -- Tooltip scanning is now LAZY. Every property below is answered from the
+    -- client's own item record (C_Item.GetItemDataByID), which for bag/bank
+    -- contents is populated before PLAYER_ENTERING_WORLD returns. The tooltip
+    -- is scanned only when that record has not arrived yet -- freshly looted
+    -- items, quest rewards -- because RequestLoadItemDataByID is asynchronous
+    -- and cannot fill the cache for this frame.
+    --
+    -- This is what removes ~262ms from a cold bag-open: the scan used to run
+    -- unconditionally, once per item, to derive properties the client already
+    -- knew.
+    local lines = nil
+    local usedTooltip = false
+    local function Lines()
+        if not lines then
+            usedTooltip = true
+            lines = ScanTooltipLines(bagID, slotID, itemLink)
+        end
+        return lines
     end
 
-    -- Check if tooltip data appears complete
-    -- A proper item tooltip should have at least 2 lines (name + something)
-    -- If tooltip is too short, data may not be fully loaded - don't cache
-    local tooltipLooksComplete = (numLines >= 2)
+    -- Quest item / starter: bindType == 4, startQuest ~= 0
+    local isQuestItem, isQuestStarter = DetectQuestItemFromAPI(itemData)
+    if isQuestItem == nil then
+        isQuestItem, isQuestStarter = DetectQuestItem(Lines(), itemData)
+    end
 
-    -- Detect all properties
-    local isPermanentEnchant = DetectPermanentEnchant(lines)
-    local isQuestItem, isQuestStarter = DetectQuestItem(lines, itemData)
-    local isQuestUsable = DetectQuestUsable(lines)
-    local isJunk = DetectJunk(lines, itemData)
-    local isUnusable = DetectUnusable(lines)
+    -- Permanent enchant: a spell slot with trigger 6 (LEARN_SPELL).
+    -- Tooltip fallback matches the word "permanently".
+    local isPermanentEnchant = DetectPermanentEnchantFromAPI(itemData)
+    if isPermanentEnchant == nil then
+        isPermanentEnchant = false
+        for _, line in ipairs(Lines()) do
+            if string.find(line.leftLower, "permanently") then
+                isPermanentEnchant = true
+                break
+            end
+        end
+    end
 
-    -- Store charges in per-slot cache during property scan (avoids double tooltip scan)
-    if bagID and slotID and tooltipLooksComplete then
-        chargesCache[bagID .. ":" .. slotID] = DetectCharges(lines)
+    -- Quest usable: has an ON_USE spell
+    local isQuestUsable = DetectQuestUsableFromAPI(itemData)
+    if isQuestUsable == nil then
+        isQuestUsable = DetectQuestUsable(Lines())
+    end
+
+    -- Junk: quality alone, no tooltip involved
+    local isJunk = DetectJunk(itemData)
+
+    -- Usability: C_PlayerInfo.CanUseItem
+    local isUnusable = self:IsUnusable(itemData, bagID, slotID)
+
+    if usedTooltip and addon.DEBUG and table.getn(lines) == 0 then
+        addon:Debug("ItemDetection: No tooltip lines for %s (bag=%s, slot=%s)",
+            tostring(itemData.name or itemLink), tostring(bagID), tostring(slotID))
     end
 
     -- Debug: log junk detection for gray items
@@ -541,9 +507,15 @@ function ItemDetection:GetItemProperties(itemData, bagID, slotID)
         isUnusable = isUnusable,
     }
 
-    -- Only cache result if tooltip data appears complete
-    -- This prevents caching incorrect results from partially-loaded item data
-    if cacheKey and tooltipLooksComplete then
+    -- Cache only fully-derived results.
+    --
+    -- If we fell back to the tooltip, the item record had not arrived yet and
+    -- the answer is PROVISIONAL. Caching it would freeze that guess forever --
+    -- nothing revisits a cache entry, so the real record landing a moment
+    -- later would never be consulted. Leaving it uncached costs one repeat
+    -- scan on the next refresh, by which time the record is almost certainly
+    -- present and the item caches properly.
+    if cacheKey and not usedTooltip then
         detectionCache[cacheKey] = result
     end
 
@@ -576,52 +548,87 @@ function ItemDetection:IsPermanentEnchant(itemData, bagID, slotID)
     return props.isPermanentEnchant
 end
 
+-- Can the player NOT use this item? (unmet class/race/level/skill requirement)
+--
+-- ClassicAPI: C_PlayerInfo.CanUseItem checks class, race, level AND skill
+-- proficiency. It replaces a tooltip scan that read GetTextColor() per line,
+-- tested whether the RGB was "red enough", then string-matched the text
+-- against every English class and race name to tell a real requirement from
+-- red flavour text. That heuristic was locale-broken by construction and could
+-- not see armor-proficiency restrictions at all.
+--
+-- Verified against the old heuristic across a 78-item inventory: 77 agreed,
+-- and the single disagreement was the API being RIGHT -- a Leather helm on a
+-- Priest, which the heuristic missed because it has no pattern for "wrong
+-- armor subclass for your class". Mail items at minLevel 1 are likewise
+-- rejected correctly, which no level comparison could ever catch.
+--
+-- No cache: this is a cheap synchronous call, unlike the tooltip scan it
+-- replaces. Requirements can also change under us (level up, skill learned),
+-- and a live call means we never serve a stale verdict.
+--
+-- IMPORTANT: CanUseItem returns FALSE for items whose data is not yet cached,
+-- not nil -- so "unknown" is indistinguishable from "unusable". Tinting on
+-- that would make items flash red on a cold cache before their data arrives.
+-- Guard by requiring the item's static data to be loaded first.
+--
+-- bagID/slotID are retained for call-site compatibility but unused: the check
+-- is now per-item, not per-slot.
 function ItemDetection:IsUnusable(itemData, bagID, slotID)
-    local props = self:GetItemProperties(itemData, bagID, slotID)
-    return props.isUnusable
+    local itemID = itemData and itemData.itemID
+    if not itemID and itemData and itemData.link then
+        itemID = addon.Modules.Utils:ExtractItemID(itemData.link)
+    end
+    if not itemID then return false end
+
+    -- Item data not loaded yet: CanUseItem would report false regardless, so
+    -- report "usable" rather than tinting something we cannot judge.
+    if C_Item.IsItemDataCachedByID and not C_Item.IsItemDataCachedByID(itemID) then
+        if C_Item.RequestLoadItemDataByID then
+            C_Item.RequestLoadItemDataByID(itemID)
+        end
+        return false
+    end
+
+    return C_PlayerInfo.CanUseItem(itemID) == false
 end
 
--- Cache-only lookup. Returns true/false when cached, nil when unknown
--- (no tooltip scan, no side effects). Lets the layout path skip tinting
--- on cold cache without blocking on ~80 tooltip scans.
+-- Backwards-compatible alias.
+--
+-- This used to be a cache-only variant returning nil on a cold cache, so the
+-- bag-open layout path could skip tinting rather than block on ~80 tooltip
+-- scans. IsUnusable is now a cheap live API call, so there is nothing to defer
+-- and no cold-cache penalty -- callers can just use the real check.
 function ItemDetection:IsUnusableCached(itemData)
-    if not itemData or not itemData.link then return nil end
-    local cacheKey = GetCacheKey(itemData.link)
-    if not cacheKey then return nil end
-    local props = detectionCache[cacheKey]
-    if not props then return nil end
-    return props.isUnusable
+    return self:IsUnusable(itemData)
 end
 
+-- Get per-item charges for a slot (e.g. 5 for a Wizard Oil).
+--
+-- ClassicAPI: C_Container.GetContainerItemCharges replaces a tooltip scan that
+-- grepped for "^(%d+) charges?$". No cache is needed -- the call is cheap.
+--
+-- IMPORTANT semantic difference: the API returns TOTAL uses in the slot, i.e.
+-- stackCount * usesPerItem. The UI displays PER-ITEM charges ("x5" on a stack
+-- of oils), so divide by the stack size to preserve that. Items without
+-- charges report 1 use per item, which we normalise to nil so the overlay
+-- stays hidden.
 function ItemDetection:GetCharges(itemData, bagID, slotID)
     if not bagID or not slotID then return nil end
-    local slotKey = bagID .. ":" .. slotID
-    -- Use per-slot cache if available
-    if chargesCache[slotKey] ~= nil then
-        return chargesCache[slotKey]
-    end
-    -- Otherwise scan tooltip fresh
-    local itemLink = itemData and itemData.link
-    local lines = ScanTooltipLines(bagID, slotID, itemLink)
-    local charges = DetectCharges(lines)
-    if table.getn(lines) >= 2 then
-        chargesCache[slotKey] = charges
-    end
-    return charges
-end
 
--- Invalidate charges cache for a specific bag (called on BAG_UPDATE)
-function ItemDetection:InvalidateCharges(bagID)
-    if bagID then
-        local prefix = bagID .. ":"
-        for key in pairs(chargesCache) do
-            if string.find(key, "^" .. prefix) then
-                chargesCache[key] = nil
-            end
-        end
-    else
-        chargesCache = {}
+    local totalUses = C_Container.GetContainerItemCharges(bagID, slotID)
+    if not totalUses then return nil end
+
+    local stack = 1
+    local info = C_Container.GetContainerItemInfo(bagID, slotID)
+    if info and info.stackCount and info.stackCount > 0 then
+        stack = info.stackCount
     end
+
+    local perItem = math.floor(totalUses / stack)
+    -- 1 use per item means "not a charged item" -- don't render an overlay.
+    if perItem <= 1 then return nil end
+    return perItem
 end
 
 --=====================================================
@@ -634,10 +641,8 @@ function ItemDetection:Initialize()
         self:ClearCache()
     end, "ItemDetection")
 
-    -- Invalidate charges cache on bag updates (charges change per-slot)
-    addon.Modules.Events:Register("BAG_UPDATE", function()
-        self:InvalidateCharges(arg1)
-    end, "ItemDetection_Charges")
+    -- No charges cache to invalidate on BAG_UPDATE any more:
+    -- C_Container.GetContainerItemCharges is a cheap live read.
 
     addon:Debug("ItemDetection module initialized")
 end

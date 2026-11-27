@@ -49,7 +49,18 @@ eventFrame:SetScript("OnEvent", function()
         for _, entry in ipairs(callbacks[event]) do
             local success, err = pcall(entry.callback, event, arg1, arg2, arg3, arg4, arg5)
             if not success then
-                addon:Error("Event callback error [%s]: %s", event, err)
+                -- Pass the error through UNCHANGED. BugGrabber/BugSack keep an
+                -- error's message only when it starts with "file:line:", so
+                -- prefixing it ("Guda: "..err) stores the whole entry as
+                -- "<unknown>:" and throws the text away -- which hid every
+                -- error raised in any Guda event handler.
+                geterrorhandler()(err)
+                -- The event name is useful context, but it goes on its own
+                -- line so it cannot corrupt the error above.
+                if addon.DEBUG then
+                    addon:Debug("Event callback error during %s (owner: %s)",
+                        tostring(event), tostring(entry.owner))
+                end
             end
         end
     end

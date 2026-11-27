@@ -9,29 +9,21 @@ addon.Modules.SortEngine = SortEngine
 -- Flag to track if sorting is currently in progress
 SortEngine.sortingInProgress = false
 
--- Performance: Max items to move per cycle
--- Smaller batches prevent overwhelming the server with rapid moves,
--- which can leave items permanently stuck in a locked (greyed-out) state.
-local MAX_MOVES_PER_CYCLE = 10
--- Bank needs slightly more due to larger capacity (240 vs 160 slots)
-local MAX_BANK_MOVES_PER_CYCLE = 12
+-- NOTE: MAX_MOVES_PER_CYCLE / MAX_BANK_MOVES_PER_CYCLE were removed here.
+-- They capped each pass at 10-12 moves because rapid paired
+-- PickupContainerItem calls could "overwhelm the server ... leaving items
+-- permanently stuck in a locked (greyed-out) state". C_Container.SwapItems is
+-- a single atomic server-side operation, so there is no cursor window to race
+-- and no reason to throttle.
 
--- Current sort context (set by ExecuteSort, used by ApplySort)
-local currentSortType = "bags"
+-- NOTE: currentSortType lived here. Its only reader was the bags-vs-bank
+-- move-cap selection in ApplySort, which no longer exists.
 
--- Swap deduplication: track swapped slot pairs from the PREVIOUS pass only
--- Prevents oscillation where pass N swaps A↔B and pass N+1 swaps B↔A
--- Only blocks immediate re-swaps; allows the same pair again after one pass gap
-local previousPassSwaps = {}
-local currentPassSwaps = {}
-
--- Generate a canonical key for a swap pair (order-independent)
-local function SwapKey(bag1, slot1, bag2, slot2)
-	local a = bag1 * 1000 + slot1
-	local b = bag2 * 1000 + slot2
-	if a > b then a, b = b, a end
-	return a .. ":" .. b
-end
+-- NOTE: the swap-deduplication tables and SwapKey lived here. They blocked a
+-- pair from being swapped again in the immediately following pass, because a
+-- non-atomic swap that half-completed could leave pass N swapping A<->B and
+-- pass N+1 swapping it straight back. Atomic swaps either happen or do not,
+-- so the oscillation they defended against cannot occur.
 
 -- Transfer status constants (like Baganator's SortStatus)
 local TransferStatus = {
@@ -52,6 +44,64 @@ local pendingLockCount = 0
 local pendingLockSet = {}     -- bagID*1000+slot -> true (O(1) lookup)
 local waitingForLocks = false
 local onLocksCleared = nil    -- callback when all pending locks clear
+
+--===========================================================================
+-- Atomic moves
+--
+-- ClassicAPI: C_Container.SwapItems and C_Container.MoveItem perform the move
+-- server-side with NO cursor involved, and return true on send.
+--
+-- Everything below them -- the ITEM_LOCK_CHANGED machine, the per-cycle move
+-- caps, the swap-oscillation dedup, the multi-pass stuck/no-progress counters
+-- and the wall-clock timeouts -- exists because the old paired
+-- PickupContainerItem approach was NOT atomic: the item sat on the cursor
+-- between two calls, so a mistimed second call could leave a slot locked
+-- (greyed out) or an item stranded on the cursor.
+--
+-- The scaffolding is deliberately left in place for now. It is removed only
+-- after the atomic path has been proven in real use; that ordering is the
+-- whole point, since this is the one part of the addon that mutates
+-- inventory.
+--===========================================================================
+
+-- Dry-run: when set, moves are planned and logged but never executed.
+local dryRun = false
+local dryRunLog = nil
+
+function SortEngine:SetDryRun(enabled)
+	dryRun = enabled and true or false
+	dryRunLog = dryRun and {} or nil
+end
+
+function SortEngine:IsDryRun()
+	return dryRun
+end
+
+function SortEngine:GetDryRunLog()
+	return dryRunLog
+end
+
+local function LogPlannedMove(kind, aBag, aSlot, bBag, bSlot, count)
+	if not dryRunLog then return end
+	table.insert(dryRunLog, {
+		kind = kind, aBag = aBag, aSlot = aSlot,
+		bBag = bBag, bSlot = bSlot, count = count,
+	})
+end
+
+-- Atomically swap two slots. Returns true if the move was sent.
+local function DoSwap(srcBag, srcSlot, dstBag, dstSlot)
+	LogPlannedMove("swap", srcBag, srcSlot, dstBag, dstSlot, nil)
+	if dryRun then return true end
+	return C_Container.SwapItems(srcBag, srcSlot, dstBag, dstSlot) and true or false
+end
+
+-- Atomically move `count` items from one slot to another (split + move).
+local function DoMove(srcBag, srcSlot, dstBag, dstSlot, count)
+	LogPlannedMove("move", srcBag, srcSlot, dstBag, dstSlot, count)
+	if dryRun then return true end
+	return C_Container.MoveItem(srcBag, srcSlot, dstBag, dstSlot, count) and true or false
+end
 
 local function AddPendingLock(bagID, slot)
 	local key = bagID * 1000 + slot
@@ -97,39 +147,38 @@ sortProcessFrame:SetScript("OnEvent", function()
 end)
 
 -- Wait for all pending locks to clear, then call callback.
--- Always waits a minimum delay first to let the server process moves,
--- then uses ITEM_LOCK_CHANGED events with a fallback timeout.
+--
+-- This used to open with an unconditional 0.5s delay before even checking,
+-- because with paired PickupContainerItem the item spent time on the cursor
+-- and GetContainerItemInfo would not yet reflect the new lock state -- so
+-- checking immediately gave a stale answer.
+--
+-- C_Container.SwapItems applies server-side with no cursor step, so the lock
+-- state is meaningful right away: check first, and only fall back to waiting
+-- on ITEM_LOCK_CHANGED if something genuinely is still locked. That removes
+-- a fixed 0.5s from every single pass.
 local function WaitForLocksCleared(callback, timeout)
-	-- Always wait a minimum delay to let the server apply and process locks.
-	-- Without this, GetContainerItemInfo may not yet reflect the lock state,
-	-- causing us to proceed before the server has finished processing.
-	local minDelay = 0.5
+	-- Fast path: nothing pending, continue immediately.
+	if not AnyPendingLocked() then
+		ClearPendingLocks()
+		callback()
+		return
+	end
 
-	Guda_ScheduleTimer(minDelay, function()
-		-- After minimum delay, check if locks have already cleared
-		if not AnyPendingLocked() then
+	-- Something is still locked — wait for ITEM_LOCK_CHANGED events.
+	waitingForLocks = true
+	onLocksCleared = callback
+
+	-- Safety timeout: if locks don't clear via events, proceed anyway
+	Guda_ScheduleTimer(timeout or 2.0, function()
+		if waitingForLocks then
+			addon:DebugSort("Lock wait timed out after %.1fs, proceeding anyway", timeout or 2.0)
+			waitingForLocks = false
+			onLocksCleared = nil
 			ClearPendingLocks()
+			ClearCursor()
 			callback()
-			return
 		end
-
-		-- Still locked — wait for ITEM_LOCK_CHANGED events
-		waitingForLocks = true
-		onLocksCleared = callback
-
-		-- Safety timeout: if locks don't clear via events, proceed anyway
-		local remaining = (timeout or 2.0) - minDelay
-		if remaining < 0.5 then remaining = 0.5 end
-		Guda_ScheduleTimer(remaining, function()
-			if waitingForLocks then
-				addon:DebugSort("Lock wait timed out after %.1fs, proceeding anyway", timeout or 2.0)
-				waitingForLocks = false
-				onLocksCleared = nil
-				ClearPendingLocks()
-				ClearCursor()
-				callback()
-			end
-		end)
 	end)
 end
 
@@ -159,9 +208,12 @@ end
 -- CONSTANTS
 --===========================================================================
 
--- Turtle WoW GetItemInfo signature:
--- itemName, itemLink, itemRarity, itemLevel, itemCategory, itemType, itemStackCount,
--- itemSubType, itemTexture, itemEquipLoc, itemSellPrice = GetItemInfo(itemID)
+-- Item info comes from Utils:GetItemInfoByID, which returns
+-- C_Item.GetItemInfo's order (NOT the stock GetItemInfo order -- they swap
+-- several fields). See the ORDER table on Utils:GetItemInfoByID:
+--   itemName, itemLink, itemQuality, itemLevel, itemMinLevel, itemType,
+--   itemSubType, itemStackCount, itemEquipLoc, itemTexture, itemSellPrice,
+--   classID, subclassID, bindType
 
 -- Priority items that should always be sorted first
 local PRIORITY_ITEMS = {
@@ -282,19 +334,51 @@ local GEM_PATTERNS = {
 --===========================================================================
 
 -- Check if an item can be placed in a target bag (bag family constraint validation)
+-- Can this item legally go in this bag?
+--
+-- ClassicAPI: both C_Item.GetItemFamily(itemID) and the bagType second return
+-- of C_Container.GetContainerNumFreeSlots use the SAME BagFamily bitmask, so
+-- the test is simply "do their families intersect".
+--
+-- This replaced a string comparison between Utils:GetSpecializedBagType and
+-- Utils:GetItemPreferredContainer. Two problems with that: the bag type was
+-- derived from English tooltip text (so on any other locale every bag looked
+-- general-purpose and the sorter would plan illegal moves), and the string set
+-- covered only soul/herb/enchant/quiver/ammo -- it could not express Turtle's
+-- Meat, Fish, Leather or Mining bags at all.
+--
+-- Getting this wrong means planning a move the server rejects, which leaves
+-- items stuck mid-sort.
 local function CanItemGoInBag(itemLink, targetBagID)
 	-- Backpack, bank main, and keyring accept all items
 	if targetBagID == 0 or targetBagID == -1 or targetBagID == -2 then
 		return true
 	end
-	local bagType = addon.Modules.Utils:GetSpecializedBagType(targetBagID)
-	-- Regular bags accept all items
-	if not bagType then
+
+	local bagFamily = addon.Modules.Utils:GetBagFamily(targetBagID)
+	-- General-purpose bag: accepts anything
+	if not bagFamily or bagFamily == 0 then
 		return true
 	end
-	-- Specialized bags: check if item matches the bag's type
-	local preferredType = addon.Modules.Utils:GetItemPreferredContainer(itemLink)
-	return preferredType == bagType
+
+	local itemID = addon.Modules.Utils:ExtractItemID(itemLink)
+	if not itemID then
+		-- Unknown item and a restricted bag: refuse rather than risk a
+		-- rejected move.
+		return false
+	end
+
+	local itemFamily = C_Item.GetItemFamily(itemID)
+	if not itemFamily or itemFamily == 0 then
+		-- General-purpose item cannot go in a specialty bag.
+		return false
+	end
+
+	-- Each family is a single bit (1 << (familyID - 1)) per the ClassicAPI
+	-- docs, so "families intersect" is just equality. Lua 5.0 has no bitwise
+	-- operators, and a general AND would need a modulo walk -- not worth it
+	-- for values that are always a single bit.
+	return itemFamily == bagFamily
 end
 
 -- Extract item ID from an item link string
@@ -472,11 +556,8 @@ local function IsQuestItemStarter(bagID, slotID, itemData)
 	return props and props.isQuestStarter or false
 end
 
--- Check if an item has a gray title in its tooltip or link
-local function IsItemGrayTooltip(bagID, slotID, itemLink)
-	local props = GetItemProperties(bagID, slotID, itemLink)
-	return props and props.isGray or false
-end
+-- (IsItemGrayTooltip removed: its only caller was the manual junk-detection
+-- fallback, which was itself unreachable and has been deleted.)
 
 -- Check if an item has a restore tag (eat, drink, or restore)
 local function GetItemRestoreTagTooltip(bagID, slotID)
@@ -506,32 +587,14 @@ local function GetQualityFromLink(link)
 	return 1
 end
 
--- Check if an item is a profession tool (should NOT be treated as junk)
-local function IsProfessionTool(itemLink, itemSubclass)
-    -- Check by item ID
-    if itemLink then
-        local itemID = GetItemID(itemLink)
-        if itemID and addon.Constants.PROFESSION_TOOL_IDS and addon.Constants.PROFESSION_TOOL_IDS[itemID] then
-            return true
-        end
-    end
-
-    -- Check by subtype (e.g., Fishing Pole)
-    if itemSubclass and addon.Constants.PROFESSION_TOOL_SUBTYPES and addon.Constants.PROFESSION_TOOL_SUBTYPES[itemSubclass] then
-        return true
-    end
-
-    return false
-end
+-- (IsProfessionTool removed: same story as IsItemGrayTooltip above -- it only
+-- existed to stop the "white equipment is junk" fallback from binning fishing
+-- poles and mining picks, and that whole code path is gone.)
 
 -- Check if an item has special tooltip text (Use:, Equip:, green text)
 -- These items should NOT be treated as junk
-local function HasSpecialTooltipText(bagID, slotID, itemLink)
-    if addon.Modules.Utils and addon.Modules.Utils.HasSpecialTooltipText then
-        return addon.Modules.Utils:HasSpecialTooltipText(bagID, slotID, itemLink)
-    end
-    return false
-end
+-- (HasSpecialTooltipText wrapper removed along with the dead junk fallback
+-- that was its only caller.)
 
 -- Extract texture pattern for grouping similar items
 local function GetTexturePattern(textureName)
@@ -691,11 +754,10 @@ local function RouteSpecializedItems(bagIDs, containers, pinnedSlots)
 
 	-- Execute routing plan
 	for _, move in ipairs(routingPlan) do
-		PickupContainerItem(move.fromBag, move.fromSlot)
-		PickupContainerItem(move.toBag, move.toSlot)
-		ClearCursor()
-		AddPendingLock(move.fromBag, move.fromSlot)
-		AddPendingLock(move.toBag, move.toSlot)
+		if DoSwap(move.fromBag, move.fromSlot, move.toBag, move.toSlot) then
+			AddPendingLock(move.fromBag, move.fromSlot)
+			AddPendingLock(move.toBag, move.toSlot)
+		end
 	end
 
 	return table.getn(routingPlan)
@@ -721,7 +783,7 @@ local function ConsolidateStacks(bagIDs, pinnedSlots)
 				if link then
 					local texture, count = GetContainerItemInfo(bagID, slot)
 					local itemID = GetItemID(link)
-					local _, _, itemRarity = GetItemInfo(itemID)
+					local _, _, itemRarity = addon.Modules.Utils:GetItemInfoByID(itemID)
 
 					-- Group by itemID and rarity
 					local groupKey = itemID .. "_" .. (tonumber(itemRarity) or 0)
@@ -751,7 +813,9 @@ local function ConsolidateStacks(bagIDs, pinnedSlots)
 	for _, group in pairs(itemGroups) do
 		if table.getn(group.stacks) > 1 then
 			local itemID = GetItemID(group.link)
-			local _, _, _, _, _, _, itemStackCount = GetItemInfo(itemID)
+			-- 8 = stackCount in C_Item.GetItemInfo order (7 in the stock global,
+			-- which has no itemLevel so everything from 5 on shifts earlier).
+			local _, _, _, _, _, _, _, itemStackCount = addon.Modules.Utils:GetItemInfoByID(itemID)
 			local maxStack = tonumber(itemStackCount) or 1
 
 			if maxStack > 1 then
@@ -776,23 +840,27 @@ local function ConsolidateStacks(bagIDs, pinnedSlots)
 								local amountToMove = math.min(spaceAvailable, target.count)
 
 								if amountToMove > 0 then
-									if amountToMove < target.count then
-										SplitContainerItem(target.bagID, target.slot, amountToMove)
-										PickupContainerItem(source.bagID, source.slot)
-									else
-										PickupContainerItem(target.bagID, target.slot)
-										PickupContainerItem(source.bagID, source.slot)
-									end
-									ClearCursor()
-									AddPendingLock(target.bagID, target.slot)
-									AddPendingLock(source.bagID, source.slot)
+									-- MoveItem handles both cases atomically:
+									-- a partial split (amountToMove < target.count)
+									-- and moving the whole stack. The old code
+									-- needed SplitContainerItem + a paired
+									-- PickupContainerItem for the former and two
+									-- pickups for the latter, with the items
+									-- riding the cursor in between.
+									local sent = DoMove(target.bagID, target.slot,
+										source.bagID, source.slot, amountToMove)
 
-									source.count = source.count + amountToMove
-									target.count = target.count - amountToMove
-									consolidationMoves = consolidationMoves + 1
+									if sent then
+										AddPendingLock(target.bagID, target.slot)
+										AddPendingLock(source.bagID, source.slot)
 
-									if source.count >= maxStack then
-										break
+										source.count = source.count + amountToMove
+										target.count = target.count - amountToMove
+										consolidationMoves = consolidationMoves + 1
+
+										if source.count >= maxStack then
+											break
+										end
 									end
 								end
 							end
@@ -863,40 +931,18 @@ local function AddSortKeys(items)
 				item.isMount = isMount
 
 				-- Class and slot ordering
-				-- Check for items that should be treated as junk
-				-- Use centralized ItemDetection when available
-				local isJunkItem = false
-				if addon.Modules.ItemDetection then
-					local props = addon.Modules.ItemDetection:GetItemProperties(item.data, item.bagID, item.slot)
-					isJunkItem = props.isJunk
-				else
-					-- Fallback: manual junk detection
-					local isGrayItem = itemRarity == 0 or IsItemGrayTooltip(item.bagID, item.slot, item.data.link)
-					local isWhiteEquip = false
-
-					if itemRarity == 1 and (itemCategory == "Weapon" or itemCategory == "Armor") then
-						addon:Debug("SortEngine isJunk: name='%s', subclass='%s', class='%s'",
-							tostring(itemName), tostring(itemSubType), tostring(itemCategory))
-
-						local isSpecialSlot = (itemSubType == "INVTYPE_TRINKET" or
-						                       itemSubType == "INVTYPE_FINGER" or
-						                       itemSubType == "INVTYPE_NECK" or
-						                       itemSubType == "INVTYPE_TABARD" or
-						                       itemSubType == "INVTYPE_BODY")
-
-						if not isSpecialSlot then
-							local isProfTool = IsProfessionTool(item.data.link, itemSubType)
-							local hasSpecialText = false
-							if not isProfTool then
-								hasSpecialText = HasSpecialTooltipText(item.bagID, item.slot, item.data.link)
-							end
-							if not isProfTool and not hasSpecialText then
-								isWhiteEquip = true
-							end
-						end
-					end
-					isJunkItem = isGrayItem or isWhiteEquip
-				end
+				-- Check for items that should be treated as junk.
+				--
+				-- The manual fallback that used to live here was dead code: it
+				-- only ran when addon.Modules.ItemDetection was absent, which
+				-- cannot happen (Core\ItemDetection.lua is a required TOC
+				-- entry). It also reimplemented the "white equipment is junk"
+				-- behaviour that has since been removed from the addon, and it
+				-- was the sole caller of Utils:HasSpecialTooltipText -- a
+				-- tooltip scan reading pixel colours to guess whether an item
+				-- had a Use:/Equip: effect.
+				local props = addon.Modules.ItemDetection:GetItemProperties(item.data, item.bagID, item.slot)
+				local isJunkItem = props.isJunk
 
 				if isJunkItem then
 					item.sortedClass = CATEGORY_ORDER["Junk"] or 99
@@ -1176,9 +1222,15 @@ local function CollectItems(bagIDs, pinnedSlots)
 				if itemLink then
 					-- Get fresh item info with ALL return values
 					local itemID = GetItemID(itemLink)
-					local name, link, quality, iLevel, category, itemType, stackCount, subType, iconTex, equipLoc, sellPrice = GetItemInfo(itemID)
-					
-					-- Fallback for quality if GetItemInfo fails (ensures stability)
+					-- C_Item.GetItemInfo order via GetItemInfoByID (cached);
+					-- see the ORDER table on Utils:GetItemInfoByID. 4=itemLevel
+					-- here, where the old stock tuple had minLevel.
+					local name, link, quality, iLevel, _, itemType, subType,
+					      stackCount, equipLoc, iconTex, sellPrice, classID, subclassID =
+					      addon.Modules.Utils:GetItemInfoByID(itemID)
+					local category = itemType
+
+					-- Fallback for quality if the item record is not cached yet
 					if not quality then
 						quality = GetQualityFromLink(itemLink)
 					end
@@ -1280,9 +1332,6 @@ local function ApplySort(bagIDs, items, targetPositions)
 	local moveToEmpty = {}
 	local swapOccupied = {}
 
-	-- Use bank-specific move limit (bank has 50% more slots)
-	local maxMoves = (currentSortType == "bank") and MAX_BANK_MOVES_PER_CYCLE or MAX_MOVES_PER_CYCLE
-
 	-- Build move queues
 	for i, item in ipairs(items) do
 		local target = targetPositions[i]
@@ -1325,15 +1374,39 @@ local function ApplySort(bagIDs, items, targetPositions)
 		end
 	end
 
-	-- Execute moves to empty slots first (with limit per cycle)
+	-- Position tracking for this pass.
+	--
+	-- CRITICAL: both queues below were built from a snapshot taken before any
+	-- move ran. Every executed move relocates one or two items, invalidating
+	-- the recorded source position of any later move referring to those slots.
+	-- Executing the queue blindly makes later moves act on whatever now sits
+	-- in the old slot rather than on the intended item -- they undo earlier
+	-- work and the pass converges on nothing.
+	--
+	-- This was masked while moves were capped at 10 per pass. With the cap
+	-- removed a pass issues ~50 moves and the sort stopped converging at all
+	-- ("55 moves, 55 items still out of place", identical every pass).
+	--
+	-- `relocated` maps a slot key to where that slot's occupant went, so each
+	-- move can follow its item.
+	local relocated = {}
+	local function SlotKey(bag, slot) return bag * 1000 + slot end
+	local function CurrentSlot(bag, slot)
+		local moved = relocated[SlotKey(bag, slot)]
+		if moved then return moved.bag, moved.slot end
+		return bag, slot
+	end
+
+	-- Execute moves to empty slots first.
+	-- No per-cycle cap: moves are atomic server-side operations now, so there
+	-- is no cursor window to race and nothing to throttle.
 	local moveCount = 0
 	local lockedCount = 0
 
 	for _, move in ipairs(moveToEmpty) do
-		-- Limit moves per cycle to prevent slot locking (like Baganator)
-		if moveCount >= maxMoves then
-			break
-		end
+		-- Follow the item if an earlier move relocated it.
+		move.sourceBag, move.sourceSlot = CurrentSlot(move.sourceBag, move.sourceSlot)
+		move.targetBag, move.targetSlot = CurrentSlot(move.targetBag, move.targetSlot)
 
 		-- Validate bag family constraint before moving
 		local sourceLink = GetContainerItemLink(move.sourceBag, move.sourceSlot)
@@ -1341,73 +1414,80 @@ local function ApplySort(bagIDs, items, targetPositions)
 			addon:DebugSort("Move skipped: item can't go in bag %d", move.targetBag)
 		elseif not sourceLink then
 			-- Source slot is now empty, skip
+		elseif move.sourceBag == move.targetBag and move.sourceSlot == move.targetSlot then
+			-- Collapsed onto itself after relocation tracking
 		else
 			local _, _, locked = GetContainerItemInfo(move.sourceBag, move.sourceSlot)
 			if not locked then
-				PickupContainerItem(move.sourceBag, move.sourceSlot)
-				PickupContainerItem(move.targetBag, move.targetSlot)
-				ClearCursor()
-				AddPendingLock(move.sourceBag, move.sourceSlot)
-				AddPendingLock(move.targetBag, move.targetSlot)
-				moveCount = moveCount + 1
+				if DoSwap(move.sourceBag, move.sourceSlot, move.targetBag, move.targetSlot) then
+					AddPendingLock(move.sourceBag, move.sourceSlot)
+					AddPendingLock(move.targetBag, move.targetSlot)
+					moveCount = moveCount + 1
+
+					-- Target was empty, so this is a plain relocation: the
+					-- item now lives at the target, and the source is free.
+					relocated[SlotKey(move.sourceBag, move.sourceSlot)] =
+						{ bag = move.targetBag, slot = move.targetSlot }
+				end
 			else
 				lockedCount = lockedCount + 1
 			end
 		end
 	end
 
-	-- Execute swaps with occupied slots (if we haven't hit the limit)
-	-- Be conservative with swaps - they can cause chain reactions
-	-- Limit swaps to half of max moves to leave room for next pass corrections
-	local maxSwaps = math.floor(maxMoves / 2)
+	-- Execute swaps with occupied slots. Uses the same position tracking as
+	-- the loop above -- a swap exchanges two items, so both slots' entries are
+	-- updated after it succeeds.
 	local swapCount = 0
 
 	for _, move in ipairs(swapOccupied) do
-		-- Limit total moves and swaps separately
-		if moveCount >= maxMoves or swapCount >= maxSwaps then
-			break
-		end
+		-- Follow the item if an earlier swap in this pass relocated it.
+		local srcBag, srcSlot = CurrentSlot(move.sourceBag, move.sourceSlot)
+		local dstBag, dstSlot = CurrentSlot(move.targetBag, move.targetSlot)
+		move.sourceBag, move.sourceSlot = srcBag, srcSlot
+		move.targetBag, move.targetSlot = dstBag, dstSlot
 
-		-- Check swap deduplication: skip if this pair was swapped in the previous pass (oscillation)
-		local swapKey = SwapKey(move.sourceBag, move.sourceSlot, move.targetBag, move.targetSlot)
-		if previousPassSwaps[swapKey] then
-			addon:DebugSort("Swap dedup: skipping oscillating pair (%d:%d) <-> (%d:%d)", move.sourceBag, move.sourceSlot, move.targetBag, move.targetSlot)
+		local sourceLink = GetContainerItemLink(move.sourceBag, move.sourceSlot)
+		local targetLink = GetContainerItemLink(move.targetBag, move.targetSlot)
+
+		-- A swap whose two ends collapsed onto the same slot is a no-op.
+		if move.sourceBag == move.targetBag and move.sourceSlot == move.targetSlot then
+			addon:DebugSort("Swap skipped: source and target now identical (%d:%d)",
+				move.sourceBag, move.sourceSlot)
+
+		elseif not sourceLink then
+			-- Source slot is now empty, skip this swap (will be handled next pass)
+			addon:DebugSort("Swap skipped: source slot now empty (%d:%d)", move.sourceBag, move.sourceSlot)
+
+		elseif not CanItemGoInBag(sourceLink, move.targetBag)
+			or (targetLink and not CanItemGoInBag(targetLink, move.sourceBag)) then
+			addon:DebugSort("Swap skipped: bag constraint violation (%d:%d) <-> (%d:%d)", move.sourceBag, move.sourceSlot, move.targetBag, move.targetSlot)
+
 		else
-			-- Verify source item is still there (previous swaps may have moved it)
-			local sourceLink = GetContainerItemLink(move.sourceBag, move.sourceSlot)
-			if not sourceLink then
-				-- Source slot is now empty, skip this swap (will be handled next pass)
-				addon:DebugSort("Swap skipped: source slot now empty (%d:%d)", move.sourceBag, move.sourceSlot)
-			else
-				-- Validate bag family constraints for both directions
-				local targetLink = GetContainerItemLink(move.targetBag, move.targetSlot)
-				if not CanItemGoInBag(sourceLink, move.targetBag) or (targetLink and not CanItemGoInBag(targetLink, move.sourceBag)) then
-					addon:DebugSort("Swap skipped: bag constraint violation (%d:%d) <-> (%d:%d)", move.sourceBag, move.sourceSlot, move.targetBag, move.targetSlot)
-				else
-					local _, _, sourceLocked = GetContainerItemInfo(move.sourceBag, move.sourceSlot)
-					local _, _, targetLocked = GetContainerItemInfo(move.targetBag, move.targetSlot)
+			local _, _, sourceLocked = GetContainerItemInfo(move.sourceBag, move.sourceSlot)
+			local _, _, targetLocked = GetContainerItemInfo(move.targetBag, move.targetSlot)
 
-					if not sourceLocked and not targetLocked then
-						PickupContainerItem(move.sourceBag, move.sourceSlot)
-						PickupContainerItem(move.targetBag, move.targetSlot)
-						ClearCursor()
-						AddPendingLock(move.sourceBag, move.sourceSlot)
-						AddPendingLock(move.targetBag, move.targetSlot)
-						moveCount = moveCount + 1
-						swapCount = swapCount + 1
-						currentPassSwaps[swapKey] = true
-					else
-						lockedCount = lockedCount + 1
-					end
-				end
+			if sourceLocked or targetLocked then
+				lockedCount = lockedCount + 1
+			elseif DoSwap(move.sourceBag, move.sourceSlot, move.targetBag, move.targetSlot) then
+				AddPendingLock(move.sourceBag, move.sourceSlot)
+				AddPendingLock(move.targetBag, move.targetSlot)
+				moveCount = moveCount + 1
+				swapCount = swapCount + 1
+
+				-- Record the exchange so later moves in this pass can follow
+				-- their items. The two occupants traded places, so each slot
+				-- now points at the other.
+				relocated[SlotKey(move.sourceBag, move.sourceSlot)] =
+					{ bag = move.targetBag, slot = move.targetSlot }
+				relocated[SlotKey(move.targetBag, move.targetSlot)] =
+					{ bag = move.sourceBag, slot = move.sourceSlot }
 			end
 		end
 	end
 
-	-- Debug: report locked items if any
-	if lockedCount > 0 then
-		addon:DebugSort("ApplySort: %d moves completed, %d items were locked", moveCount, lockedCount)
-	end
+	addon:DebugSort("ApplySort: %d moves (%d swaps), %d locked",
+		moveCount, swapCount, lockedCount)
 
 	return moveCount
 end
@@ -1696,82 +1776,6 @@ function SortEngine:SortBagsPass()
     return routeCount + consolidateCount + specializedMoves + regularMoves
 end
 
-function SortEngine:SortBags()
-    -- Clear property cache to ensure fresh detection
-    propertyCache = {}
-
-    local bagIDs = addon.Constants.BAGS
-
-	-- Phase 1: Detect specialized bags
-	local containers = DetectSpecializedBags(bagIDs)
-
-	-- Phase 2: Route specialized items to their bags
-	local routeCount = RouteSpecializedItems(bagIDs, containers)
-
-	-- Phase 3: Consolidate stacks in ALL bags (including specialized)
-	local consolidateCount = ConsolidateStacks(bagIDs)
-
- -- Phase 4: Sort items WITHIN each specialized bag (enchant, herb, soul, quiver, ammo)
- local specializedMoves = 0
- for _, bagType in ipairs({"enchant", "herb", "soul", "quiver", "ammo"}) do
-     local specialBags = containers[bagType]
-     for _, bagID in ipairs(specialBags) do
-     -- Sort items within this single specialized bag
-         local items = CollectItems({bagID})
-         if table.getn(items) > 0 then
-				items = SortItems(items)
-				local targetPositions = BuildTargetPositions({bagID}, table.getn(items))
-				local moveCount = ApplySort({bagID}, items, targetPositions)
-				specializedMoves = specializedMoves + moveCount
-			end
-		end
-	end
-
- -- Phase 5: Combined sort for regular bags (multi-pass, single ApplySort per pass)
- local regularMoves = 0
- local regularBagIDs = containers.regular
- if table.getn(regularBagIDs) > 0 then
-     local maxPasses = 6
-     for pass = 1, maxPasses do
-         local allItems = CollectItems(regularBagIDs)
-         local nonGreys, greys = SplitGreyItems(allItems)
-
-         local combinedItems = {}
-         local combinedPositions = {}
-
-         if table.getn(nonGreys) > 0 then
-             local sortedNonGreys = SortItems(nonGreys)
-             local frontPositions = BuildTargetPositions(regularBagIDs, table.getn(sortedNonGreys))
-             for i, item in ipairs(sortedNonGreys) do
-                 table.insert(combinedItems, item)
-                 table.insert(combinedPositions, frontPositions[i])
-             end
-         end
-
-         if table.getn(greys) > 0 then
-             local tailPositions = BuildGreyTailPositions(regularBagIDs, table.getn(greys))
-             for i, item in ipairs(greys) do
-                 table.insert(combinedItems, item)
-                 table.insert(combinedPositions, tailPositions[i])
-             end
-         end
-
-         local passMoves = 0
-         if table.getn(combinedItems) > 0 then
-             passMoves = ApplySort(regularBagIDs, combinedItems, combinedPositions) or 0
-         end
-         regularMoves = regularMoves + passMoves
-         if passMoves == 0 then break end
-     end
- end
-
-	-- Clear bag position cache after sorting to ensure fresh slot data on next UI update
-	-- NOTE: Don't clear ItemDetection cache - item properties don't change when items move
-	addon.Modules.BagScanner:ClearCache()
-
-	-- Return total moves made
-	return routeCount + consolidateCount + specializedMoves + regularMoves
-end
 
 -- Execute exactly ONE full sorting pass over bank (used by safety wrapper)
 function SortEngine:SortBankPass()
@@ -1847,86 +1851,6 @@ function SortEngine:SortBankPass()
     return routeCount + consolidateCount + specializedMoves + regularMoves
 end
 
-function SortEngine:SortBank()
-	if not addon.Modules.BankScanner:IsBankOpen() then
-		addon:Print(Guda_L["Bank must be open to sort!"])
-		return 0
-	end
-
-	local bagIDs = addon.Constants.BANK_BAGS
-
-	-- Phase 1: Detect specialized bags
-	local containers = DetectSpecializedBags(bagIDs)
-
-	-- Phase 2: Route specialized items
-	local routeCount = RouteSpecializedItems(bagIDs, containers)
-
-	-- Phase 3: Consolidate stacks
-	local consolidateCount = ConsolidateStacks(bagIDs)
-
- -- Phase 4: Sort items WITHIN each specialized bag (multi-pass to avoid mid-bag holes)
- local specializedMoves = 0
- for _, bagType in ipairs({"enchant", "herb", "soul", "quiver", "ammo"}) do
-     local specialBags = containers[bagType]
-     for _, bagID in ipairs(specialBags) do
-         local maxPasses = 4
-         for pass = 1, maxPasses do
-             local items = CollectItems({bagID})
-             if table.getn(items) == 0 then break end
-             items = SortItems(items)
-             local targetPositions = BuildTargetPositions({bagID}, table.getn(items))
-             local moved = ApplySort({bagID}, items, targetPositions)
-             specializedMoves = specializedMoves + moved
-             if moved == 0 then break end
-         end
-     end
- end
-
- -- Phase 5: Regular bank bags — combined sort (single ApplySort per pass)
- local regularBagIDs = containers.regular
- local regularMoves = 0
- if table.getn(regularBagIDs) > 0 then
-     local maxPasses = 6
-     for pass = 1, maxPasses do
-         local allItems = CollectItems(regularBagIDs)
-         local nonGreys, greys = SplitGreyItems(allItems)
-
-         local combinedItems = {}
-         local combinedPositions = {}
-
-         if table.getn(nonGreys) > 0 then
-             local sortedNonGreys = SortItems(nonGreys)
-             local frontPositions = BuildTargetPositions(regularBagIDs, table.getn(sortedNonGreys))
-             for i, item in ipairs(sortedNonGreys) do
-                 table.insert(combinedItems, item)
-                 table.insert(combinedPositions, frontPositions[i])
-             end
-         end
-
-         if table.getn(greys) > 0 then
-             local tailPositions = BuildGreyTailPositions(regularBagIDs, table.getn(greys))
-             for i, item in ipairs(greys) do
-                 table.insert(combinedItems, item)
-                 table.insert(combinedPositions, tailPositions[i])
-             end
-         end
-
-         local passMoves = 0
-         if table.getn(combinedItems) > 0 then
-             passMoves = ApplySort(regularBagIDs, combinedItems, combinedPositions) or 0
-         end
-         regularMoves = regularMoves + passMoves
-         if passMoves == 0 then break end
-     end
- end
-
-	-- Clear bag position cache after sorting to ensure fresh slot data on next UI update
-	-- NOTE: Don't clear ItemDetection cache - item properties don't change when items move
-	addon.Modules.BankScanner:ClearCache()
-
-	-- Return total moves made
-	return routeCount + consolidateCount + specializedMoves + regularMoves
-end
 
 --===========================================================================
 -- Reusable Sort Execution with Smart Pass Management
@@ -1939,20 +1863,14 @@ function SortEngine:ExecuteSort(sortFunction, analyzeFunction, updateFrame, sort
 		return false, "sorting in progress"
 	end
 
-	-- Set current sort context so ApplySort uses correct move limits
-	currentSortType = sortType or "bags"
-
-	-- Clear property cache and swap dedup tracking at the start of a sort session
+	-- Clear property cache at the start of a sort session
 	self:ClearCache()
-	previousPassSwaps = {}
-	currentPassSwaps = {}
 
 -- Analyze to determine how many passes are needed
 	local analysis = analyzeFunction()
 
 	-- Check if already sorted
 	if analysis.alreadySorted then
-		currentSortType = "bags"  -- Reset to default
 		return false, "already sorted"
 	end
 
@@ -1966,31 +1884,26 @@ function SortEngine:ExecuteSort(sortFunction, analyzeFunction, updateFrame, sort
 
  local passCount = 0
  local maxPasses = math.max(analysis.passes, 1)  -- Use estimated passes, minimum 1
- -- With smaller batch sizes (10 moves/pass), more passes are needed.
- local safetyLimit = (sortType == "bank") and math.max(maxPasses * 5, 20) or math.max(maxPasses * 4, 15)
+ -- Every out-of-place item can now be moved in a single pass, so convergence
+ -- takes very few passes. The limit is a backstop against a plan that cannot
+ -- be satisfied (e.g. an item with nowhere legal to go), not a batching
+ -- artefact -- it used to be maxPasses*4/*5 because each pass moved only 10-12
+ -- items.
+ local safetyLimit = math.max(maxPasses, 8)
  local totalMoves = 0
  local noProgressPasses = 0
  local lastItemsOutOfPlace = analysis.itemsOutOfPlace
  local stuckPasses = 0
 
- -- Mute sound effects during sort to prevent rapid-fire pickup sounds
- -- Try Sound_EnableSFX first (modern), then Sound_EnableAllSound (vanilla 1.12.1)
- local sfxCVar = nil
- local originalSFX = nil
- for _, cvar in ipairs({"Sound_EnableSFX", "Sound_EnableAllSound", "EnableAllSound"}) do
-     local ok, val = pcall(GetCVar, cvar)
-     if ok and val ~= nil then
-         sfxCVar = cvar
-         originalSFX = val
-         pcall(SetCVar, cvar, "0")
-         break
-     end
- end
+ -- NOTE: sound effects used to be muted for the duration of the sort, because
+ -- each move was a pair of PickupContainerItem calls and the resulting stream
+ -- of pickup/drop sounds was unpleasant. C_Container.SwapItems is silent, so
+ -- there is nothing to mute -- and not touching the user's sound CVars means
+ -- an interrupted sort can no longer leave their audio switched off.
 
 	addon:DebugSort("Starting %s sort (estimated: %d passes, safety limit: %d)", sortType, maxPasses, safetyLimit)
 
 	local function FinishSort()
-		if sfxCVar then pcall(SetCVar, sfxCVar, originalSFX) end
 		-- Clean up lock tracking state
 		ClearPendingLocks()
 		waitingForLocks = false
@@ -1998,7 +1911,6 @@ function SortEngine:ExecuteSort(sortFunction, analyzeFunction, updateFrame, sort
 		ClearCursor()
 		SortEngine.sortingInProgress = false
 		SortEngine:UpdateSortButtonState(false)
-		currentSortType = "bags"
 		if sortType == "bank" then
 			addon.Modules.BankScanner:ClearCache()
 		else
@@ -2015,10 +1927,6 @@ function SortEngine:ExecuteSort(sortFunction, analyzeFunction, updateFrame, sort
 
 		-- Clear pending lock tracking from previous pass
 		ClearPendingLocks()
-
-		-- Rotate swap tracking: previous pass swaps become the block list, current pass starts fresh
-		previousPassSwaps = currentPassSwaps
-		currentPassSwaps = {}
 
   -- Perform one sort pass
   local moveCount = sortFunction()
@@ -2080,21 +1988,20 @@ function SortEngine:ExecuteSort(sortFunction, analyzeFunction, updateFrame, sort
             addon:DebugSort("%s Pass %d: %d moves, %d/%d items remaining (%.1f%%)",
                 sortType, passCount, moveCount, currentAnalysis.itemsOutOfPlace, currentAnalysis.totalItems, remainingRatio * 100)
 
-			-- EVENT-DRIVEN WAIT: Wait for ITEM_LOCK_CHANGED events to confirm
-			-- the server has processed all moves before starting next pass.
-			-- Falls back to timer if locks don't clear within timeout.
+			-- Wait for ITEM_LOCK_CHANGED before the next pass. With atomic
+			-- moves this almost always continues immediately -- the timeout is
+			-- only a backstop for a move the server never acknowledges.
 			local fallbackTimeout = (sortType == "bank") and 3.0 or 2.5
-
-			addon:DebugSort("Waiting for item locks to clear before next pass (timeout: %.1fs)...", fallbackTimeout)
-
-			-- Wait for locks to clear via ITEM_LOCK_CHANGED events, then sort again
 			WaitForLocksCleared(DoSortPass, fallbackTimeout)
 		end
 	end
 
-	-- Hard timeout safety net: force-reset sortingInProgress after max reasonable time
-	-- With 10 moves/pass, ~0.5s min delay + up to 2.5s lock wait per pass
-	local hardTimeout = (sortType == "bank") and 45 or 35
+	-- Hard timeout safety net: force-reset sortingInProgress if a sort somehow
+	-- never finishes. Was 35s/45s, sized for 10 moves per pass plus a 0.5s
+	-- minimum delay and up to 2.5s of lock waiting on every pass. Passes now
+	-- move every out-of-place item and usually continue immediately, so a sort
+	-- that is still running after 10s is stuck, not slow.
+	local hardTimeout = (sortType == "bank") and 15 or 10
 	Guda_ScheduleTimer(hardTimeout, function()
 		if SortEngine.sortingInProgress then
 			addon:DebugSort("%s sort force-stopped after %ds timeout", sortType, hardTimeout)

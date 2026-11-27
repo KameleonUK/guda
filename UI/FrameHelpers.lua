@@ -43,15 +43,15 @@ function Guda_CategorizeItem(itemData, bagID, slotID, categories, specialItems, 
     end
 
     -- Use CategoryManager rule engine if available, otherwise fall back to legacy logic.
-    -- Fast path: cache-only lookup. CacheWarmer populates categoryCache in the
-    -- background; on cold miss we skip rule evaluation (which would otherwise
-    -- trigger tooltip scans per item) and use itemData.class as a rough bucket.
-    -- CacheWarmer's completion marker re-triggers BagFrame:Update so items land
-    -- in their real categories once warmup finishes.
+    --
+    -- This used to be a cache-only lookup that fell back to itemData.class as a
+    -- rough bucket on a cold miss, because evaluating the rules could cascade
+    -- into a tooltip scan per item. CacheWarmer then re-triggered
+    -- BagFrame:Update once warmup finished so items landed in their real
+    -- categories. Rule evaluation no longer scans tooltips, so categorise
+    -- properly on the first pass and drop the two-phase dance.
     if addon.Modules.CategoryManager then
-        if addon.Modules.CategoryManager.CategorizeItemCached then
-            cat = addon.Modules.CategoryManager:CategorizeItemCached(itemData, isOtherChar)
-        end
+        cat = addon.Modules.CategoryManager:CategorizeItem(itemData, bagID, slotID, isOtherChar)
         if not cat then
             cat = itemData.class or "Miscellaneous"
         end

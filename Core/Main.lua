@@ -9,6 +9,12 @@ addon.Modules.Main = Main
 
 -- Initialize addon
 function Main:Initialize()
+    -- Core/Init.lua sets this when the ClassicAPI gate fails. It has already
+    -- printed the reason; bail out silently rather than erroring per-module.
+    if addon.APIMissing then
+        return
+    end
+
     -- Wait for PLAYER_LOGIN to ensure saved variables are loaded
     addon.Modules.Events:OnPlayerLogin(function()
         addon:Print(L["Initializing..."])
@@ -32,6 +38,12 @@ function Main:Initialize()
         addon.Modules.MailboxScanner:Initialize()
         addon.Modules.MoneyTracker:Initialize()
 		addon.Modules.EquipmentScanner:Initialize()
+
+        -- Quest log linkage: maps bag items to the quests that actually need
+        -- them, so quest state can drive the UI instead of per-item guesses.
+        if addon.Modules.QuestLog then
+            addon.Modules.QuestLog:Initialize()
+        end
 
         -- Initialize equipment sets (Outfitter/ItemRack integration)
         if addon.Modules.EquipmentSets then
@@ -92,11 +104,10 @@ function Main:Initialize()
             addon.Modules.ClamOpener:Initialize()
         end
 
-        -- Pre-warm ItemDetection / BagScanner caches in the background so the
-        -- first bag-frame open after login doesn't freeze on tooltip scans.
-        if addon.Modules.CacheWarmer and addon.Modules.CacheWarmer.Initialize then
-            addon.Modules.CacheWarmer:Initialize()
-        end
+        -- (CacheWarmer removed: it existed to pre-warm ~80 synchronous tooltip
+        -- scans before the first bag open. Those scans are gone, and measuring
+        -- with it disabled showed no difference in open time, scan count or
+        -- cache hit rates.)
 
         -- Setup slash commands
         Main:SetupSlashCommands()
@@ -142,12 +153,71 @@ function Main:SetupSlashCommands()
             addon.Modules.MailboxFrame:Toggle()
 
         elseif msg == "sort" then
-            -- Sort bags
-            addon.Modules.SortEngine:SortBags()
+            -- Route through the same handler as the Sort button. The handler
+            -- carries logic this command used to skip entirely:
+            --   * category view does a stack merge, not a reorder (reordering
+            --     slots is invisible when CategoryManager controls the display)
+            --   * refuses to sort another character's cached bags
+            --   * runs the managed multi-pass loop via ExecuteSort so the sort
+            --     actually converges
+            -- No fallback: the old SortEngine:SortBags() duplicate was a
+            -- single-pass implementation that ignored pinned slots, so falling
+            -- back to it would silently do the wrong thing.
+            if Guda_BagFrame_Sort then
+                Guda_BagFrame_Sort()
+            else
+                addon:Print("Sort unavailable: bag frame not loaded.")
+            end
 
         elseif msg == "sortbank" then
-            -- Sort bank
-            addon.Modules.SortEngine:SortBank()
+            -- Same reasoning as /guda sort above; the bank handler also checks
+            -- that the bank window is actually open.
+            if Guda_BankFrame_Sort then
+                Guda_BankFrame_Sort()
+            else
+                addon:Print("Bank sort unavailable: bank frame not loaded.")
+            end
+
+        elseif msg == "sortdry" or msg == "sort dryrun" then
+            -- Compute the full sort plan and print it WITHOUT moving anything.
+            -- With no test harness available this is the closest thing to a
+            -- dry run for the only code in the addon that mutates inventory.
+            local SE = addon.Modules.SortEngine
+            if not (SE and SE.SetDryRun) then
+                addon:Print("Dry-run not available")
+                return
+            end
+            -- Calls SortBagsPass directly, so note two differences from
+            -- /guda sort and the Sort button:
+            --   * ONE pass. The pass is synchronous, so its log is complete
+            --     when it returns; the managed loop is timer-driven and would
+            --     leave us printing an empty log. Later passes are not shown.
+            --   * No view check. In category view the button merges stacks
+            --     instead of reordering, whereas this always plans a reorder.
+            SE:SetDryRun(true)
+            local ok, err = pcall(function() SE:SortBagsPass() end)
+            if not ok then
+                SE:SetDryRun(false)
+                addon:Print("Dry run failed: %s", tostring(err))
+                return
+            end
+            local log = SE:GetDryRunLog() or {}
+            addon:Print("=== sort dry run (one pass): %d planned moves ===", table.getn(log))
+            for i, m in ipairs(log) do
+                if i > 40 then
+                    addon:Print("  ... %d more", table.getn(log) - 40)
+                    break
+                end
+                if m.kind == "move" then
+                    addon:Print("  move x%s  %d:%d -> %d:%d",
+                        tostring(m.count), m.aBag, m.aSlot, m.bBag, m.bSlot)
+                else
+                    addon:Print("  swap     %d:%d <-> %d:%d",
+                        m.aBag, m.aSlot, m.bBag, m.bSlot)
+                end
+            end
+            SE:SetDryRun(false)
+            addon:Print("=== nothing was moved ===")
 
         elseif msg == "openclams" or msg == "clams" then
             -- Open all clams in bags
@@ -231,6 +301,69 @@ function Main:SetupSlashCommands()
                 addon:Print("Button Pool: %d total (%d shown, %d hidden, %d inUse, %d available, max %d)",
                     stats.total, stats.shown, stats.hidden, stats.inUse, stats.available, stats.maxSize)
             end
+            -- Tagged profiler: the ClassicAPI migration baseline
+            if addon.Perf then
+                addon.Perf:Print()
+            end
+
+        elseif msg == "scans" then
+            -- Tooltip scan counters + cache hit rates. This is the headline
+            -- metric for the ClassicAPI migration: scans should fall stage
+            -- over stage. Record the output before starting Stage 1.
+            addon:Print("=== Guda Tooltip Scans ===")
+            -- Short labels and narrow padding so each line fits one chat row.
+            local total = 0
+            if addon.Perf then
+                for _, e in ipairs(addon.Perf:GetSorted()) do
+                    if string.find(e.tag, "^TooltipScan%.") then
+                        local _, _, short = string.find(e.tag, "%.([^%.]+)$")
+                        addon:Print("  %-18s n=%d", short or e.tag, e.count)
+                        total = total + e.count
+                    end
+                end
+            end
+            addon:Print("  TOTAL scans: %d", total)
+            if addon.Modules.Utils and addon.Modules.Utils.GetTooltipCacheStats then
+                local s = addon.Modules.Utils:GetTooltipCacheStats()
+                addon:Print("Tooltip:  %d hit / %d miss (%.0f%%)", s.hits, s.misses, s.hitRate)
+            end
+            if addon.Modules.ItemDetection and addon.Modules.ItemDetection.GetCacheStats then
+                local s = addon.Modules.ItemDetection:GetCacheStats()
+                addon:Print("ItemDet:  %d hit / %d miss (%.0f%%, %d items)",
+                    s.hits, s.misses, s.hitRate, s.size)
+            end
+            if addon.Modules.CategoryManager and addon.Modules.CategoryManager.GetCacheStats then
+                local s = addon.Modules.CategoryManager:GetCacheStats()
+                addon:Print("Category: %d hit / %d miss (%.0f%%)", s.hits, s.misses, s.hitRate)
+            end
+
+
+        elseif msg == "quests" then
+            -- Show the item -> active quest map built from the quest log.
+            local QL = addon.Modules.QuestLog
+            if not QL then
+                addon:Print("QuestLog module not loaded.")
+                return
+            end
+            QL:Rebuild()
+            local quests = QL:GetActiveQuests()
+            addon:Print("=== Active quests (%d) ===", QL:CountQuests())
+            for questID, title in pairs(quests) do
+                addon:Print("  [%d] %s", questID, tostring(title))
+            end
+            addon:Print("=== Items linked to active quests (%d) ===", QL:CountItems())
+            for bagID = 0, 4 do
+                for slotID = 1, (GetContainerNumSlots(bagID) or 0) do
+                    local info = C_Container.GetContainerItemInfo(bagID, slotID)
+                    if info and info.itemID then
+                        local active, title, _, kind = QL:GetQuestForItem(info.itemID)
+                        if active then
+                            addon:Print("  %s (%s) -> %s",
+                                tostring(info.itemName), tostring(kind), tostring(title))
+                        end
+                    end
+                end
+            end
 
         elseif msg == "perfreset" then
             -- Reset performance statistics
@@ -249,6 +382,11 @@ function Main:SetupSlashCommands()
             -- Clear item detection cache
             if addon.Modules.ItemDetection and addon.Modules.ItemDetection.ClearCache then
                 addon.Modules.ItemDetection:ClearCache()
+            end
+            -- Reset the tagged profiler
+            if addon.Perf then
+                addon.Perf:Reset()
+                addon:Print("Profiler reset.")
             end
 
         elseif msg == "poolreset" then
@@ -281,6 +419,7 @@ function Main:SetupSlashCommands()
             addon:Print(L["/guda debugsort - Toggle sort debug output"])
             addon:Print(L["/guda cleanup - Remove old characters"])
             addon:Print(L["/guda perf - Show performance stats"])
+            addon:Print("/guda scans - Show tooltip scan counts and cache hit rates")
             addon:Print(L["/guda perfreset - Reset performance stats"])
             addon:Print(L["/guda poolreset - Reset button pool (debug)"])
 

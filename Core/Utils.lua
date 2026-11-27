@@ -27,12 +27,18 @@ function Guda_ScheduleTimer(delay, callback)
         if this.elapsed >= this.delay then
             this:SetScript("OnUpdate", nil)
             this:Hide()
+            -- Snapshot the callback BEFORE returning the frame to the pool.
+            -- A callback that re-schedules would otherwise re-acquire this very
+            -- frame and overwrite this.callback/this.delay while we are still
+            -- inside it, so the re-scheduled timer would fire the wrong function.
+            local cb = this.callback
+            this.callback = nil
             -- Return frame to pool if not full
             if table.getn(timerPool) < TIMER_POOL_MAX then
                 table.insert(timerPool, this)
             end
             -- Execute callback
-            this.callback()
+            if cb then cb() end
         end
     end)
     frame:Show()
@@ -42,12 +48,14 @@ end
 -- Tooltip Scan Caching
 -- Caches results of expensive tooltip scanning operations
 --=============================================================================
+-- Only two scanners remain, so only two sub-caches are needed.
+--
+-- Removed: questItem (declared but never read or written, even before the
+-- migration), specialText (HasSpecialTooltipText deleted), bindOnEquip and
+-- uniqueItem (both now single field reads off the cached item record, which
+-- needs no cache of its own).
 local tooltipCache = {
-    questItem = {},       -- IsQuestItem results
-    specialText = {},     -- HasSpecialTooltipText results
-    bindOnEquip = {},     -- IsBindOnEquip results
-    uniqueItem = {},      -- IsUniqueItem results
-    restoreTag = {},      -- GetConsumableRestoreTag results
+    restoreTag = {},      -- GetConsumableRestoreTag results (Food vs Drink)
     fullText = {},        -- GetTooltipText results (full tooltip lowercased, for ~t: search)
 }
 local tooltipCacheStats = {
@@ -57,10 +65,6 @@ local tooltipCacheStats = {
 
 -- Clear all tooltip caches
 function Utils:ClearTooltipCache()
-    tooltipCache.questItem = {}
-    tooltipCache.specialText = {}
-    tooltipCache.bindOnEquip = {}
-    tooltipCache.uniqueItem = {}
     tooltipCache.restoreTag = {}
     tooltipCache.fullText = {}
     tooltipCacheStats.hits = 0
@@ -80,12 +84,14 @@ function Utils:GetTooltipCacheStats()
     }
 end
 
--- Generate cache key from item link
+-- Generate cache key from item link.
+-- Returns a NUMBER, matching Utils:ExtractItemID. This previously returned the
+-- raw string capture, so the tooltip caches were keyed by "6948" while every
+-- other cache used 6948 -- distinct keys for the same item.
 local function GetTooltipCacheKey(itemLink)
     if not itemLink then return nil end
-    -- Extract item ID from link for stable caching
     local _, _, itemID = string.find(itemLink, "item:(%d+)")
-    return itemID
+    return itemID and tonumber(itemID) or nil
 end
 
 --=============================================================================
@@ -95,7 +101,10 @@ end
 --=============================================================================
 
 -- Frame budget configuration
-local FRAME_BUDGET_SECONDS = 0.1  -- 100ms budget per frame (same as Baganator)
+-- One frame at 60fps. This is a *smoothing* budget: work is spread across
+-- frames so no single frame stalls. The previous value of 0.1 (100ms) was
+-- ~6 frames' worth, i.e. a visible hitch rather than smoothing.
+local FRAME_BUDGET_SECONDS = 0.016
 local lastEntryTime = 0
 local workQueue = {}
 local workQueueFrame = nil
@@ -262,6 +271,155 @@ local performanceStats = {
     lastUpdateDuration = 0,
     averageUpdateDuration = 0,
 }
+
+--=============================================================================
+-- Tagged Profiler (Guda.Perf)
+--
+-- Baseline instrumentation for the ClassicAPI migration: we need to be able to
+-- prove that replacing tooltip scraping with real API calls actually helped,
+-- rather than assuming it.
+--
+-- GetTime() on 1.12 is roughly frame-granular, so an individual call very often
+-- measures as 0. Only the AGGREGATES are meaningful -- read `count` and `total`,
+-- and treat `max` as indicative only.
+--
+-- Usage:
+--   Guda.Perf:Begin("tag")  ... work ...  Guda.Perf:End("tag")
+-- Begin/End nest per-tag via a depth counter, so a recursive or re-entrant
+-- function accumulates its outermost span once rather than double-counting.
+--=============================================================================
+local perfTags = {}
+local perfEnabled = true
+
+local Perf = {}
+addon.Perf = Perf
+
+-- Clock selection.
+--
+-- GetTime() only advances ONCE PER FRAME on 1.12, so at 60fps everything it
+-- measures quantises to ~16ms. That made short, frequently-called functions
+-- unmeasurable: a tag would read 47ms / 62ms / 78ms across three runs of the
+-- same code purely from where frame boundaries happened to fall.
+--
+-- debugprofilestop() gives real sub-frame resolution and exists on this client
+-- (BetterCharacterStats and KLHThreatMeter both use it).
+--
+-- UNITS: despite the name and the usual Blizzard documentation, this client
+-- returns NANOSECONDS, not milliseconds. Verified with /guda clockprobe:
+--   * raw value ~47,836,760,138 (nanoseconds since client launch)
+--   * two back-to-back reads differ by ~180-390 (sub-microsecond, as expected)
+--   * a 200k-iteration Lua loop measured 6,198,382 => 6.2ms, plausible
+--   * across one GetTime() frame tick (0.016s) it advanced 30,573,608
+--     => 30.5ms for a >=16ms frame; same order, GetTime only resolves whole frames
+-- Assuming milliseconds reported a bag open as "466,910,076ms".
+--
+-- Both branches below yield MILLISECONDS so Perf:Print never rescales.
+local NS_PER_MS = 1000000
+local now
+if debugprofilestop then
+    debugprofilestart()
+    now = function() return debugprofilestop() / NS_PER_MS end
+else
+    now = function() return GetTime() * 1000 end
+end
+
+-- True when timings are frame-quantised and only call counts are trustworthy.
+function Perf:IsLowResolution()
+    return debugprofilestop == nil
+end
+
+function Perf:Begin(tag)
+    if not perfEnabled or not tag then return end
+    local t = perfTags[tag]
+    if not t then
+        t = { count = 0, total = 0, max = 0, depth = 0, started = 0 }
+        perfTags[tag] = t
+    end
+    -- Only the outermost Begin starts the clock (re-entrancy guard)
+    if t.depth == 0 then
+        t.started = now()
+    end
+    t.depth = t.depth + 1
+end
+
+function Perf:End(tag)
+    if not perfEnabled or not tag then return end
+    local t = perfTags[tag]
+    if not t or t.depth == 0 then return end
+    t.depth = t.depth - 1
+    if t.depth > 0 then return end  -- inner span, outer one is still timing
+
+    local elapsed = now() - t.started
+    if elapsed < 0 then elapsed = 0 end
+    t.count = t.count + 1
+    t.total = t.total + elapsed
+    if elapsed > t.max then t.max = elapsed end
+end
+
+-- Increment a tag's counter without timing it (for pure call-count metrics)
+function Perf:Count(tag)
+    if not perfEnabled or not tag then return end
+    local t = perfTags[tag]
+    if not t then
+        t = { count = 0, total = 0, max = 0, depth = 0, started = 0 }
+        perfTags[tag] = t
+    end
+    t.count = t.count + 1
+end
+
+function Perf:Reset()
+    perfTags = {}
+end
+
+function Perf:SetEnabled(enabled)
+    perfEnabled = enabled and true or false
+end
+
+function Perf:IsEnabled()
+    return perfEnabled
+end
+
+-- Returns an array of {tag, count, total, max} sorted by total time descending
+function Perf:GetSorted()
+    local list = {}
+    for tag, t in pairs(perfTags) do
+        table.insert(list, { tag = tag, count = t.count, total = t.total, max = t.max })
+    end
+    table.sort(list, function(a, b)
+        if a.total == b.total then return a.tag < b.tag end
+        return a.total > b.total
+    end)
+    return list
+end
+
+function Perf:Print()
+    local list = self:GetSorted()
+    if table.getn(list) == 0 then
+        addon:Print("No profiler samples recorded. (Perf enabled: %s)", tostring(perfEnabled))
+        return
+    end
+    if self:IsLowResolution() then
+        addon:Print("=== Guda Profiler (LOW RES - counts only) ===")
+        addon:Print("  debugprofilestop() unavailable; times are frame-quantised.")
+    else
+        addon:Print("=== Guda Profiler (by total time) ===")
+    end
+    for _, e in ipairs(list) do
+        -- Keep each entry on ONE chat line. Long tags plus wide %-34s padding
+        -- wrap in the default chat frame, which splits the tag from its numbers
+        -- and makes stage-over-stage comparison unreadable. Drop the module
+        -- prefix ("ItemDetection.ScanTooltipLines" -> "ScanTooltipLines") and
+        -- pad narrowly instead.
+        local short = e.tag
+        local _, _, tail = string.find(short, "%.([^%.]+)$")
+        if tail then short = tail end
+        -- e.total / e.max are ALREADY in milliseconds (see the clock selection
+        -- at the top of this section) -- do not rescale. Two decimals because
+        -- debugprofilestop resolves well below 1ms.
+        addon:Print("  %-20s n=%-5d %8.2fms (max %.2f)",
+            short, e.count, e.total, e.max)
+    end
+end
 
 -- Get the current frame budget setting (in seconds)
 function Utils:GetFrameBudget()
@@ -431,43 +589,120 @@ function Utils:ExtractItemID(itemLink)
 end
 
 -- Get item info with error handling (does not cache)
--- Turtle WoW GetItemInfo signature:
--- itemName, itemLink, itemRarity, itemLevel, itemCategory, itemType, itemStackCount, itemSubType, itemTexture, itemEquipLoc, itemSellPrice
+-- Returns C_Item.GetItemInfo's order, truncated at bindType:
+--   itemName, itemLink, itemQuality, itemLevel, itemMinLevel, itemType,
+--   itemSubType, itemStackCount, itemEquipLoc, itemTexture, itemSellPrice,
+--   classID, subclassID, bindType
+-- This is NOT the stock GetItemInfo order -- see the ORDER table on
+-- Utils:GetItemInfoByID for the side-by-side comparison.
 function Utils:GetItemInfoSafe(itemID)
     if not itemID then
         addon:Debug("GetItemInfoSafe: nil itemID")
         return nil
     end
 
-    local itemName, itemLink, itemRarity, itemLevel, itemCategory, itemType, itemStackCount, itemSubType, itemTexture, itemEquipLoc, itemSellPrice = GetItemInfo(itemID)
+    -- C_Item.GetItemInfo, not the stock global. This is a ClassicAPI-only
+    -- build, so there is no reason to keep using the short vanilla tuple --
+    -- and the two functions order their fields DIFFERENTLY, which was the
+    -- source of a real bug (retail-shaped indices read off the stock global).
+    -- See the ORDER note on Utils:GetItemInfoByID below.
+    local itemName, itemLink, itemQuality, itemLevel, itemMinLevel, itemType,
+          itemSubType, itemStackCount, itemEquipLoc, itemTexture, itemSellPrice,
+          classID, subclassID, bindType = C_Item.GetItemInfo(itemID)
 
     if not itemName then
-        addon:Debug("GetItemInfoSafe: GetItemInfo failed for itemID %d", itemID)
+        addon:Debug("GetItemInfoSafe: C_Item.GetItemInfo failed for itemID %d", itemID)
         return nil
     end
 
-    return itemName, itemLink, itemRarity, itemLevel, itemCategory, itemType, itemStackCount, itemSubType, itemTexture, itemEquipLoc, itemSellPrice
+    return itemName, itemLink, itemQuality, itemLevel, itemMinLevel, itemType,
+           itemSubType, itemStackCount, itemEquipLoc, itemTexture, itemSellPrice,
+           classID, subclassID, bindType
 end
 
--- Get item info with caching (wrapper for backward compatibility)
-function Utils:GetItemInfo(itemLink)
-    if not itemLink then return nil end
-
-    if itemCache[itemLink] then
-        return unpack(itemCache[itemLink])
-    end
-
-    local itemID = self:ExtractItemID(itemLink)
+-- Get item info by itemID, cached.
+--
+-- Preferred entry point. Keying the cache on the numeric itemID rather than on
+-- the full link means enchanted/suffixed variants of the same item share one
+-- entry instead of each allocating their own -- the old link-keyed itemCache
+-- grew unbounded for the whole session.
+--
+-- ORDER: this returns C_Item.GetItemInfo's order, which is NOT the stock
+-- GetItemInfo order. C_Item.GetItemInfo inserts itemLevel at position 4, so
+-- from 5 onwards the stock tuple sits ONE POSITION EARLIER. It is not a swap
+-- of two fields; it is a shift, and it is a bug magnet. Spelled out:
+--
+--   #   C_Item.GetItemInfo (this)   stock GetItemInfo (10 returns)
+--   1   name                        itemName
+--   2   link                        itemString
+--   3   quality                     itemQuality
+--   4   itemLevel                   itemMinLevel    <-- stock has NO itemLevel
+--   5   itemMinLevel                itemType
+--   6   itemType                    itemSubType
+--   7   itemSubType                 itemStackCount
+--   8   itemStackCount              itemEquipLoc
+--   9   itemEquipLoc                itemTexture
+--  10   itemTexture                 itemValue (sellPrice)
+--  11   sellPrice                   (absent)
+--  12   classID                     (absent)
+--  13   subclassID                  (absent)
+--  14   bindType                    (absent)
+--
+-- Neither tuple has a separate "category" field: the localized class name is
+-- itemType (6 here, 5 in the stock global).
+--
+-- Positions 12-14 are the locale-independent numeric class IDs and the bind
+-- type; they are the reason this build uses C_Item.GetItemInfo rather than the
+-- short stock tuple. Fields 15-18 (expansionID, setID, isCraftingReagent,
+-- itemDescription) are not cached: on this client the first three are
+-- constants and the description is unused.
+--
+-- Sources: the stock order is the Turtle WoW API documentation for
+-- GetItemInfo (itemValue added in 1.18.1); the 18-value order is the
+-- ClassicAPI reference, section C_Item.GetItemInfo.
+--
+-- NOTE: PERF_BASELINE.md's "Turtle 11-tuple" (itemCategory at 5, texture at 9,
+-- equipLoc at 10) is WRONG on two counts -- there is no itemCategory, and
+-- equipLoc/texture are at 8/9, not 9/10. Do not use it as a reference.
+function Utils:GetItemInfoByID(itemID)
     if not itemID then return nil end
 
-    local itemName, retLink, itemRarity, itemLevel, itemCategory, itemType, itemStackCount, itemSubType, itemTexture, itemEquipLoc, itemSellPrice = self:GetItemInfoSafe(itemID)
+    local cached = itemCache[itemID]
+    if cached then
+        return cached[1], cached[2], cached[3], cached[4], cached[5], cached[6],
+               cached[7], cached[8], cached[9], cached[10], cached[11],
+               cached[12], cached[13], cached[14]
+    end
+
+    local itemName, retLink, itemQuality, itemLevel, itemMinLevel, itemType,
+          itemSubType, itemStackCount, itemEquipLoc, itemTexture, itemSellPrice,
+          classID, subclassID, bindType = self:GetItemInfoSafe(itemID)
 
     if itemName then
-        itemCache[itemLink] = {itemName, retLink, itemRarity, itemLevel, itemCategory, itemType, itemStackCount, itemSubType, itemTexture, itemEquipLoc, itemSellPrice}
-        return itemName, retLink, itemRarity, itemLevel, itemCategory, itemType, itemStackCount, itemSubType, itemTexture, itemEquipLoc, itemSellPrice
+        itemCache[itemID] = {itemName, retLink, itemQuality, itemLevel, itemMinLevel,
+                             itemType, itemSubType, itemStackCount, itemEquipLoc,
+                             itemTexture, itemSellPrice, classID, subclassID, bindType}
+        return itemName, retLink, itemQuality, itemLevel, itemMinLevel, itemType,
+               itemSubType, itemStackCount, itemEquipLoc, itemTexture, itemSellPrice,
+               classID, subclassID, bindType
     end
 
     return nil
+end
+
+-- Get item info from a link (compatibility wrapper).
+--
+-- Kept for the call sites that only ever have a link (mail, merchant, chat
+-- hyperlinks). Where a bag/slot is available prefer GetItemInfoByID with the
+-- itemID from C_Container.GetContainerItemInfo -- it skips this parse entirely.
+--
+-- NOTE: this must extract the ID first. GetItemInfo(link) returns nil on this
+-- client; it resolves by numeric itemID or name only.
+function Utils:GetItemInfo(itemLink)
+    if not itemLink then return nil end
+    local itemID = self:ExtractItemID(itemLink)
+    if not itemID then return nil end
+    return self:GetItemInfoByID(itemID)
 end
 
 -- Create a single shared tooltip for all scanning operations
@@ -475,6 +710,52 @@ end
 local scanTooltip = CreateFrame("GameTooltip", "GudaScanTooltip", nil, "GameTooltipTemplate")
 scanTooltip:SetOwner(WorldFrame, "ANCHOR_NONE")
 local SCAN_TOOLTIP_NAME = "GudaScanTooltip"
+
+--=============================================================================
+-- Scan instrumentation.
+--
+-- Every tooltip scan in the addon -- from Utils, ItemDetection, SortEngine and
+-- QuestItemBar alike -- goes through this one tooltip object, so wrapping its
+-- setters here counts ALL of them in a single place. This is the number the
+-- ClassicAPI migration is judged on; see /guda scans.
+--
+-- Cost note: it is the SetBagItem/SetHyperlink call that is expensive (it can
+-- block 50-500ms on an uncached item), not reading the resulting FontStrings,
+-- which is why the counters live on the setters.
+--=============================================================================
+do
+    local function wrapSetter(name, tag)
+        if not scanTooltip[name] then return end
+
+        -- Resolve the method through the GameTooltip metatable at CALL time
+        -- rather than capturing it now.
+        --
+        -- Core/Tooltip.lua replaces GameTooltip.SetBagItem/SetHyperlink later in
+        -- the load order, and GudaScanTooltip inherits those shared methods.
+        -- Capturing the current value here would store the pre-hook function on
+        -- this instance, permanently shadowing Tooltip.lua's version for the scan
+        -- tooltip -- notably its SetHyperlink wrapper, which strips the |H...|h
+        -- decoration the native call rejects. Late binding keeps whatever hook
+        -- chain is in effect, so this stays pure instrumentation.
+        --
+        -- Called with an explicit self because GameTooltip[name] is the shared
+        -- method, not a bound closure.
+        --
+        -- Count, not Begin/End: SetHyperlink raises on an unknown link type
+        -- (ItemDetection's SafeSetHyperlink pcalls it to detect exactly that),
+        -- and a Begin/End pair around a throwing call would leak an open span.
+        -- Count is the metric that matters anyway -- scans eliminated per stage.
+        -- For duration, read the enclosing ItemDetection.ScanTooltipLines tag.
+        scanTooltip[name] = function(self, a1, a2, a3, a4)
+            addon.Perf:Count(tag)
+            return GameTooltip[name](self, a1, a2, a3, a4)
+        end
+    end
+
+    wrapSetter("SetBagItem",       "TooltipScan.SetBagItem")
+    wrapSetter("SetHyperlink",     "TooltipScan.SetHyperlink")
+    wrapSetter("SetInventoryItem", "TooltipScan.SetInventoryItem")
+end
 
 -- Public getter for the shared scan tooltip (used by ItemDetection, SortEngine)
 function Utils:GetScanTooltip()
@@ -498,6 +779,10 @@ function Utils:GetInboxItemLink(index, itemIndex)
     -- Let's try to use GetItemInfo(name) as the primary way.
     local name, texture, count, quality = GetInboxItem(index, itemIndex or 1)
     if name then
+        -- NOTE: the stock global, deliberately. C_Item.GetItemInfo does not accept
+        -- an item NAME (no name -> ID resolver exists), and a name is all we have
+        -- here. Positions 1 and 2 are name and link in both tuples, so this is
+        -- safe as written.
         local itemName, link = GetItemInfo(name)
         if link then
             return link
@@ -667,128 +952,6 @@ local function HasSpecialTextPattern(textLower)
     return false
 end
 
--- Check if an item's tooltip contains yellow or green description text
--- This indicates the item has a use effect, equip effect, or special property
--- Returns: hasSpecialText (boolean), textType ("yellow", "green", or nil)
-function Utils:HasSpecialTooltipText(bagID, slotID, itemLink)
-    bagID = tonumber(bagID)
-    slotID = tonumber(slotID)
-
-    -- Get item link for cache key if not provided
-    local cacheLink = itemLink
-    if not cacheLink and bagID and slotID then
-        cacheLink = GetContainerItemLink(bagID, slotID)
-    end
-
-    -- Check cache first
-    local cacheKey = GetTooltipCacheKey(cacheLink)
-    if cacheKey and tooltipCache.specialText[cacheKey] ~= nil then
-        tooltipCacheStats.hits = tooltipCacheStats.hits + 1
-        local cached = tooltipCache.specialText[cacheKey]
-        return cached.hasSpecial, cached.textType
-    end
-    tooltipCacheStats.misses = tooltipCacheStats.misses + 1
-
-    local tooltip = GetScanTooltip()
-    if not tooltip then return false, nil end
-
-    tooltip:ClearLines()
-
-    -- Set the tooltip to the item
-    if bagID and slotID then
-        tooltip:SetBagItem(bagID, slotID)
-    elseif itemLink then
-        local _, _, itemString = string.find(itemLink, "(item:%d+:%d+:%d+:%d+)")
-        if itemString then
-            tooltip:SetHyperlink(itemString)
-        else
-            return false, nil
-        end
-    else
-        return false, nil
-    end
-
-    local numLines = tooltip:NumLines() or 0
-    if numLines == 0 then
-        -- Cache negative result
-        if cacheKey then
-            tooltipCache.specialText[cacheKey] = { hasSpecial = false, textType = nil }
-        end
-        return false, nil
-    end
-
-    -- Scan tooltip lines for yellow or green text
-    for i = 2, numLines do  -- Start from line 2 (skip item name on line 1)
-        local leftLine = getglobal("GudaScanTooltipTextLeft" .. i)
-        if leftLine and leftLine:IsShown() then
-            local text = leftLine:GetText()
-            local r, g, b = leftLine:GetTextColor()
-
-            if text and r and g and b then
-                local textLower = string.lower(text)
-
-                -- Check for yellow/gold text (Use:, Equip:, Chance on hit:, etc.)
-                if IsYellowColor(r, g, b) then
-                    -- Use optimized prefix-based pattern check
-                    if HasSpecialTextPattern(textLower) then
-                        addon:Debug("HasSpecialTooltipText: YELLOW match in: %s", text)
-                        -- Cache positive result
-                        if cacheKey then
-                            tooltipCache.specialText[cacheKey] = { hasSpecial = true, textType = "yellow" }
-                        end
-                        return true, "yellow"
-                    end
-                end
-
-                -- Check for green text (set bonuses, enchants, special properties)
-                -- Green text is ALWAYS considered special (no pattern check needed)
-                if IsGreenColor(r, g, b) then
-                    addon:Debug("HasSpecialTooltipText: Found GREEN text: %s (r=%.2f g=%.2f b=%.2f)", text, r, g, b)
-                    -- Cache positive result
-                    if cacheKey then
-                        tooltipCache.specialText[cacheKey] = { hasSpecial = true, textType = "green" }
-                    end
-                    return true, "green"
-                end
-
-                -- Also check for "Use:" or "Equip:" regardless of color (some items may have different colors)
-                if string.find(textLower, "^use:") or string.find(textLower, "^equip:") then
-                    addon:Debug("HasSpecialTooltipText: Found Use/Equip text: %s", text)
-                    -- Cache positive result
-                    if cacheKey then
-                        tooltipCache.specialText[cacheKey] = { hasSpecial = true, textType = "yellow" }
-                    end
-                    return true, "yellow"
-                end
-            end
-        end
-
-        -- Also check right side of tooltip
-        local rightLine = getglobal("GudaScanTooltipTextRight" .. i)
-        if rightLine and rightLine:IsShown() then
-            local text = rightLine:GetText()
-            local r, g, b = rightLine:GetTextColor()
-
-            if text and r and g and b then
-                if IsYellowColor(r, g, b) or IsGreenColor(r, g, b) then
-                    addon:Debug("HasSpecialTooltipText: Found special text (right): %s", text)
-                    local textType = IsYellowColor(r, g, b) and "yellow" or "green"
-                    -- Cache positive result
-                    if cacheKey then
-                        tooltipCache.specialText[cacheKey] = { hasSpecial = true, textType = textType }
-                    end
-                    return true, textType
-                end
-            end
-        end
-    end
-
-    -- Cache negative result
-    if cacheKey then
-        tooltipCache.specialText[cacheKey] = { hasSpecial = false, textType = nil }
-    end
-    return false, nil
-end
 
 -- Check if an item is a quest item by scanning its tooltip (internal helper)
 -- Returns: isQuestItem, isQuestStarter
@@ -871,10 +1034,37 @@ function Utils:IsQuestItem(bagID, slotID, itemData, isOtherChar, isBank)
     if itemLink then
         itemID = self:ExtractItemID(itemLink)
         if itemID then
-            local _, _, _, _, cat, typ = self:GetItemInfoSafe(itemID)
-            itemCategory = cat or itemCategory
+            -- C_Item.GetItemInfo order: 6 = itemType. The stock global had
+            -- itemType at 5 and itemSubType at 6 (it has no itemLevel, so
+            -- everything from 5 on sits one position earlier). There is no
+            -- separate "category" field in either tuple, so category and
+            -- type both take itemType.
+            local _, _, _, _, _, typ = self:GetItemInfoSafe(itemID)
+            itemCategory = typ or itemCategory
             itemType = typ or itemType
         end
+    end
+
+    -- Primary source: the client's own item record.
+    --
+    -- bindType == 4 means Quest, startQuest is the Quest.dbc row this item
+    -- begins. Exact, locale-independent, and no tooltip involved. This
+    -- replaced up to TWO tooltip scans per item (one to rule out enchant
+    -- scrolls, one for quest-starter text) in a function that had no cache.
+    local itemRecord = itemID and C_Item.GetItemDataByID(itemID) or nil
+    if itemRecord then
+        local starter = (itemRecord.startQuest or 0) ~= 0
+        if itemRecord.bindType == 4 or starter then
+            return true, starter
+        end
+        -- Record says it is not a quest item. Fall through only to the
+        -- faction-specific override list below, never to a tooltip.
+        isQuestItem = false
+        isQuestStarter = false
+    elseif itemID and C_Item.RequestLoadItemDataByID then
+        -- Not cached yet; ask for it. Falls through to the tooltip path
+        -- below so this frame still gets an answer.
+        C_Item.RequestLoadItemDataByID(itemID)
     end
 
     -- Early exit: exclude known non-quest items that the API misclassifies as "Quest"
@@ -887,8 +1077,11 @@ function Utils:IsQuestItem(bagID, slotID, itemData, isOtherChar, isBank)
                          itemType == "Weapon" or itemType == "Armor")
     local isQuestCategory = (itemCategory == "Quest" or itemType == "Quest")
 
+    -- Fallback below runs only while the item record is still loading.
+    local recordMissing = (itemRecord == nil)
+
     -- Priority 1: If explicitly categorized as Quest, check if it's actually an enchant item first
-    if isQuestCategory then
+    if recordMissing and isQuestCategory then
         -- Check tooltip for "Permanently" (enchanting scrolls should not be quest items)
         if not isOtherChar and bagID and slotID then
             local tooltip = GetScanTooltip()
@@ -905,7 +1098,7 @@ function Utils:IsQuestItem(bagID, slotID, itemData, isOtherChar, isBank)
     end
 
     -- Priority 2: Tooltip scanning for current character items
-    if not isOtherChar and bagID and slotID then
+    if recordMissing and not isOtherChar and bagID and slotID then
         local tooltip = GetScanTooltip()
         tooltip:ClearLines()
 
@@ -929,7 +1122,9 @@ function Utils:IsQuestItem(bagID, slotID, itemData, isOtherChar, isBank)
         end
     end
 
-    -- Priority 3: Check QuestItemsDB for known faction-specific quest items
+    -- Priority 3: Check QuestItemsDB for known faction-specific quest items.
+    -- Retained: this is a hand-maintained list of items whose records do not
+    -- carry the quest bind type but which are quest items in practice.
     if not isQuestItem and itemID and addon.IsQuestItemByID then
         local playerFaction = UnitFactionGroup("player")
         if addon:IsQuestItemByID(itemID, playerFaction) then
@@ -946,7 +1141,11 @@ function Utils:IsQuestItemTooltip(bagID, slotID)
     return isQuest
 end
 
--- Check if an item has a gray title in its tooltip or link
+-- Check if an item is poor (gray) quality.
+--
+-- Was: open a tooltip on the slot and look for the |cff9d9d9d colour code in
+-- line 1. Now reads quality straight from the container info, falling back to
+-- the link's colour code for saved/other-character items that have no slot.
 function Utils:IsItemGrayTooltip(bagID, slotID, itemLink)
     -- Check link first if provided (works for other characters too)
     if itemLink and string.find(itemLink, "|cff9d9d9d") then
@@ -955,21 +1154,8 @@ function Utils:IsItemGrayTooltip(bagID, slotID, itemLink)
 
     if not bagID or not slotID then return false end
 
-    local tooltip = GetScanTooltip()
-    tooltip:ClearLines()
-    tooltip:SetBagItem(bagID, slotID)
-
-    local line = getglobal("GudaScanTooltipTextLeft1")
-    if line then
-        local text = line:GetText()
-        if text then
-            -- Poor quality color code is |cff9d9d9d
-            if string.find(text, "|cff9d9d9d") then
-                return true
-            end
-        end
-    end
-    return false
+    local info = C_Container.GetContainerItemInfo(bagID, slotID)
+    return (info and info.quality == 0) or false
 end
 
 -- Get bag slot count
@@ -995,7 +1181,8 @@ function Utils:IsBagValid(bagID)
     if bagID == 0 or bagID == -1 or bagID == -2 then
         return true
     end
-    return GetContainerNumSlots(bagID) and GetContainerNumSlots(bagID) > 0
+    local slots = GetContainerNumSlots(bagID)
+    return (slots and slots > 0) and true or false
 end
 
 -- Truncate text to length
@@ -1016,7 +1203,6 @@ end
 -- "箭袋" on zhCN, etc.). We resolve the local-client strings at runtime by
 -- querying a few reference itemIDs that exist in every WoW 1.12 client, so
 -- the rest of the code can match against the local language without hardcoding.
-local localizedBagTypes = {}     -- lowercased localized subType -> "quiver"/"ammo"/...
 local localizedProjectiles = {}  -- localized subType (any case) -> "arrow"/"bullet"
 local localizedTypesResolved = false
 
@@ -1035,11 +1221,9 @@ local function ResolveLocalizedTypes()
     for i = 1, 2 do
         local src = sources[i]
         if src then
-            if src.quiver  then localizedBagTypes[string.lower(src.quiver)]  = "quiver"  end
-            if src.ammo    then localizedBagTypes[string.lower(src.ammo)]    = "ammo"    end
-            if src.soul    then localizedBagTypes[string.lower(src.soul)]    = "soul"    end
-            if src.herb    then localizedBagTypes[string.lower(src.herb)]    = "herb"    end
-            if src.enchant then localizedBagTypes[string.lower(src.enchant)] = "enchant" end
+            -- Bag-type name resolution removed: bag families now come from the
+            -- BagFamily bitmask (Utils:GetBagFamily), which is already
+            -- locale-independent. Projectile types still need this mapping.
             if src.arrow   then localizedProjectiles[src.arrow]  = "arrow"  end
             if src.bullet  then localizedProjectiles[src.bullet] = "bullet" end
         end
@@ -1047,97 +1231,93 @@ local function ResolveLocalizedTypes()
     localizedTypesResolved = true
 end
 
+--=============================================================================
+-- Specialized bag families
+--
+-- ClassicAPI reports bag/item families as a bitmask: `1 << (familyID - 1)`.
+-- Both C_Item.GetItemFamily(itemID) and the second return of
+-- C_Container.GetContainerNumFreeSlots(bagID) use this SAME encoding, so an
+-- item fits a bag iff their families intersect (see docs/ClassicAPI.md).
+--
+-- This replaced a tooltip scan that grepped bag names for "soul bag", "herb
+-- bag", "quiver", "ammo pouch". That was uncached, ran per-bag on every full
+-- scan (and up to 4x per bag in BankScanner), and only worked on enUS clients
+-- -- on any other locale every bag read as "regular", so the sorter would
+-- happily plan illegal moves into a soul bag.
+--
+-- Turtle adds four custom families beyond retail's vanilla set. Their bit
+-- values collide with retail's meanings for Gem/Mining bags, which is
+-- harmless here because we only ever compare Turtle items against Turtle bags
+-- -- do NOT "correct" these to retail's numbering.
+--=============================================================================
+local BAG_FAMILY_QUIVER   = 1      -- 0x001  arrows
+local BAG_FAMILY_AMMO     = 2      -- 0x002  bullets
+local BAG_FAMILY_SOUL     = 4      -- 0x004  soul shards
+local BAG_FAMILY_HERB     = 32     -- 0x020
+local BAG_FAMILY_ENCHANT  = 64     -- 0x040
+local BAG_FAMILY_ENGINEER = 128    -- 0x080
+local BAG_FAMILY_KEYRING  = 256    -- 0x100
+local BAG_FAMILY_MEAT     = 512    -- 0x200  Turtle
+local BAG_FAMILY_FISH     = 1024   -- 0x400  Turtle
+local BAG_FAMILY_LEATHER  = 2048   -- 0x800  Turtle
+local BAG_FAMILY_MINING   = 4096   -- 0x1000 Turtle
+
+-- Bitmask -> the string names the rest of the addon already branches on.
+-- Kept as strings so the ~19 existing call sites are unchanged; the bitmask
+-- is the source of truth and is exposed separately via GetBagFamily.
+local BAG_FAMILY_NAMES = {
+    [BAG_FAMILY_QUIVER]   = "quiver",
+    [BAG_FAMILY_AMMO]     = "ammo",
+    [BAG_FAMILY_SOUL]     = "soul",
+    [BAG_FAMILY_HERB]     = "herb",
+    [BAG_FAMILY_ENCHANT]  = "enchant",
+    [BAG_FAMILY_ENGINEER] = "engineering",
+    [BAG_FAMILY_MEAT]     = "meat",
+    [BAG_FAMILY_FISH]     = "fish",
+    [BAG_FAMILY_LEATHER]  = "leather",
+    [BAG_FAMILY_MINING]   = "mining",
+}
+
+-- Raw BagFamily bitmask for a bag, or 0 for general-purpose / unknown.
+--
+-- GetContainerNumFreeSlots only answers for bags 0-4; bank bags and the
+-- keyring return (0, 0) from it, so those resolve via the bag item instead.
+function Utils:GetBagFamily(bagID)
+    if bagID == nil or bagID == 0 then
+        return 0  -- backpack is always general-purpose
+    end
+
+    if bagID >= 1 and bagID <= 4 then
+        local _, family = C_Container.GetContainerNumFreeSlots(bagID)
+        if family and family ~= 0 then
+            return family
+        end
+        -- fall through: derive from the bag item if the slot reported nothing
+    end
+
+    -- Bank bags, keyring, or a bag whose family the container call didn't give.
+    local invSlot = ContainerIDToInventoryID(bagID)
+    if not invSlot then return 0 end
+    local link = GetInventoryItemLink("player", invSlot)
+    if not link then return 0 end
+    local itemID = self:ExtractItemID(link)
+    if not itemID then return 0 end
+
+    return C_Item.GetItemFamily(itemID) or 0
+end
+
+-- Named bag type ("soul", "herb", "quiver", ...), or nil for general-purpose.
 function Utils:GetSpecializedBagType(bagID)
-    -- Skip backpack, bank, and keyring
+    -- Keyring reports the keyring family; callers treat it as its own thing.
     if bagID == 0 or bagID == -1 or bagID == -2 then
         return nil
     end
 
-    -- Get the bag item
-    local invSlot = ContainerIDToInventoryID(bagID)
-    if not invSlot then
+    local family = self:GetBagFamily(bagID)
+    if not family or family == 0 then
         return nil
     end
-
-    local link = GetInventoryItemLink("player", invSlot)
-    if not link then
-        return nil
-    end
-
-    local itemID = self:ExtractItemID(link)
-
-    -- Try GetItemInfo first (more reliable when available)
-    if itemID then
-        local _, _, _, _, _, itemType = self:GetItemInfoSafe(itemID)
-        if itemType then
-            local typeLower = string.lower(itemType)
-
-            -- Locale-independent: match against resolved local-client strings
-            ResolveLocalizedTypes()
-            if localizedBagTypes[typeLower] then
-                return localizedBagTypes[typeLower]
-            end
-
-            if string.find(typeLower, "soul bag") or string.find(typeLower, "soul pouch") then
-                return "soul"
-            end
-            if string.find(typeLower, "herb bag") then
-                return "herb"
-            end
-            if string.find(typeLower, "enchanting bag") then
-                return "enchant"
-            end
-            if string.find(typeLower, "quiver") then
-                return "quiver"
-            end
-            if string.find(typeLower, "ammo pouch") then
-                return "ammo"
-            end
-        end
-    end
-
-    -- Fallback: tooltip scanning for all bag types
-    local tooltip = GetScanTooltip()
-    tooltip:ClearLines()
-    tooltip:SetInventoryItem("player", invSlot)
-
-    for i = 1, tooltip:NumLines() do
-        local line = getglobal("GudaScanTooltipTextLeft" .. i)
-        if line then
-            local text = line:GetText()
-            if text then
-                local textLower = string.lower(text)
-
-                -- Soul Bag / Soul Pouch
-                if string.find(textLower, "soul bag") or string.find(textLower, "soul pouch") or
-                   (string.find(textLower, "soul") and (string.find(textLower, "bag") or string.find(textLower, "pouch"))) then
-                    return "soul"
-                end
-
-                -- Herb Bag
-                if string.find(textLower, "herb bag") then
-                    return "herb"
-                end
-
-                -- Enchanting Bag
-                if string.find(textLower, "enchanting bag") then
-                    return "enchant"
-                end
-
-                -- Quiver
-                if string.find(textLower, "quiver") then
-                    return "quiver"
-                end
-
-                -- Ammo Pouch
-                if string.find(textLower, "ammo pouch") then
-                    return "ammo"
-                end
-            end
-        end
-    end
-
-    return nil
+    return BAG_FAMILY_NAMES[family]
 end
 
 -- Simple helper to check if a bag is of a specific type
@@ -1160,6 +1340,12 @@ function Utils:IsSoulBag(bagID)
 end
 
 -- Get container priority for sorting (higher = more important)
+--
+-- Any specialized bag outranks a general-purpose one: its slots can only hold
+-- one family, so filling them first leaves the flexible slots free. The
+-- Turtle-only families (meat/fish/leather/mining) are grouped with the other
+-- profession bags rather than falling through to "regular", which is what
+-- happened while bag types were derived from English tooltip strings.
 function Utils:GetContainerPriority(bagID)
     local bagType = self:GetSpecializedBagType(bagID)
     if bagType == "enchant" then
@@ -1168,6 +1354,9 @@ function Utils:GetContainerPriority(bagID)
         return 45
     elseif bagType == "soul" then
         return 40
+    elseif bagType == "engineering" or bagType == "meat" or bagType == "fish"
+        or bagType == "leather" or bagType == "mining" then
+        return 35
     elseif bagType == "quiver" then
         return 30
     elseif bagType == "ammo" then
@@ -1337,7 +1526,9 @@ function Utils:GetItemPreferredContainer(itemLink)
     local itemID = self:ExtractItemID(itemLink)
     if not itemID then return nil end
 
-    local itemName, _, itemRarity, itemLevel, itemCategory, itemType, itemStackCount, itemSubType, itemTexture = self:GetItemInfoSafe(itemID)
+    -- C_Item.GetItemInfo order; see Utils:GetItemInfoByID.
+    local itemName, _, itemRarity, itemLevel, _, itemType, itemSubType,
+          itemStackCount, _, itemTexture = self:GetItemInfoSafe(itemID)
     if not itemType then return nil end
 
     -- Locale-independent projectile routing. Don't gate on itemCategory string
@@ -1363,125 +1554,62 @@ function Utils:GetItemPreferredContainer(itemLink)
     return nil
 end
 
--- Check if an item is "Binds when equipped" by scanning its tooltip
--- For bank items, use itemLink since SetBagItem may not work for bank slots
+-- Check if an item is "Binds when equipped".
+--
+-- ClassicAPI: bindType == 2 (0=none 1=BoP 2=BoE 3=BoU 4=Quest). Replaced a
+-- tooltip scan matching the English phrase "binds when equipped", which meant
+-- the BoE rule silently matched nothing on any non-enUS client.
+--
+-- No tooltipCache entry needed -- GetItemDataByID is a cached synchronous read.
 function Utils:IsBindOnEquip(bagID, slotID, itemLink)
-    if not bagID or not slotID then return false end
-
-    -- Get item link for cache key if not provided
-    local cacheLink = itemLink or GetContainerItemLink(bagID, slotID)
-
-    -- Check cache first
-    local cacheKey = GetTooltipCacheKey(cacheLink)
-    if cacheKey and tooltipCache.bindOnEquip[cacheKey] ~= nil then
-        tooltipCacheStats.hits = tooltipCacheStats.hits + 1
-        return tooltipCache.bindOnEquip[cacheKey]
+    local itemID
+    if bagID and slotID then
+        local info = C_Container.GetContainerItemInfo(bagID, slotID)
+        itemID = info and info.itemID
     end
-    tooltipCacheStats.misses = tooltipCacheStats.misses + 1
+    if not itemID and itemLink then
+        itemID = self:ExtractItemID(itemLink)
+    end
+    if not itemID then return false end
 
-    local tooltip = GetScanTooltip()
-    if not tooltip then return false end
-
-    tooltip:ClearLines()
-
-    -- Try SetBagItem first (works for regular bags and bank when open)
-    tooltip:SetBagItem(bagID, slotID)
-
-    local numLines = tooltip:NumLines()
-
-    -- If no lines and we have itemLink, try SetHyperlink with itemString as fallback
-    if (not numLines or numLines == 0) and itemLink then
-        -- Extract itemString from link (format: item:12345:0:0:0...)
-        local _, _, itemString = string.find(itemLink, "(item:%d+:%d+:%d+:%d+)")
-        if itemString then
-            tooltip:ClearLines()
-            tooltip:SetHyperlink(itemString)
-            numLines = tooltip:NumLines()
+    local data = C_Item.GetItemDataByID(itemID)
+    if not data then
+        if C_Item.RequestLoadItemDataByID then
+            C_Item.RequestLoadItemDataByID(itemID)
         end
-    end
-
-    if not numLines or numLines == 0 then
-        if cacheKey then tooltipCache.bindOnEquip[cacheKey] = false end
         return false
     end
-
-    -- Check tooltip lines for "Binds when equipped"
-    for i = 1, numLines do
-        local line = getglobal("GudaScanTooltipTextLeft" .. i)
-        if line then
-            local text = line:GetText()
-            if text and string.find(string.lower(text), "binds when equipped") then
-                if cacheKey then tooltipCache.bindOnEquip[cacheKey] = true end
-                return true
-            end
-        end
-    end
-
-    if cacheKey then tooltipCache.bindOnEquip[cacheKey] = false end
-    return false
+    return data.bindType == 2
 end
 
--- Check if an item is "Unique" by scanning its tooltip
+-- Check if an item is "Unique" (you may carry only one).
+--
+-- ClassicAPI: maxCount is the per-character cap -- 0 = unlimited, 1 = unique,
+-- anything else a specific limit. Replaced a tooltip scan matching the English
+-- word "unique" while excluding "unique-equipped"; that comparison never
+-- matched on a non-enUS client.
+--
+-- Note this now also reports items with a cap above 1 (e.g. "Unique (3)"),
+-- which the old string match missed entirely.
 function Utils:IsUniqueItem(bagID, slotID, itemLink)
-    if not bagID or not slotID then return false end
-
-    -- Get item link for cache key if not provided
-    local cacheLink = itemLink or GetContainerItemLink(bagID, slotID)
-
-    -- Check cache first
-    local cacheKey = GetTooltipCacheKey(cacheLink)
-    if cacheKey and tooltipCache.uniqueItem[cacheKey] ~= nil then
-        tooltipCacheStats.hits = tooltipCacheStats.hits + 1
-        return tooltipCache.uniqueItem[cacheKey]
+    local itemID
+    if bagID and slotID then
+        local info = C_Container.GetContainerItemInfo(bagID, slotID)
+        itemID = info and info.itemID
     end
-    tooltipCacheStats.misses = tooltipCacheStats.misses + 1
+    if not itemID and itemLink then
+        itemID = self:ExtractItemID(itemLink)
+    end
+    if not itemID then return false end
 
-    local tooltip = GetScanTooltip()
-    if not tooltip then
-        if cacheKey then tooltipCache.uniqueItem[cacheKey] = false end
+    local data = C_Item.GetItemDataByID(itemID)
+    if not data then
+        if C_Item.RequestLoadItemDataByID then
+            C_Item.RequestLoadItemDataByID(itemID)
+        end
         return false
     end
-
-    tooltip:ClearLines()
-
-    -- Try SetBagItem first (works for regular bags and bank when open)
-    tooltip:SetBagItem(bagID, slotID)
-
-    local numLines = tooltip:NumLines()
-
-    -- If no lines and we have itemLink, try SetHyperlink with itemString as fallback
-    if (not numLines or numLines == 0) and itemLink then
-        local _, _, itemString = string.find(itemLink, "(item:%d+:%d+:%d+:%d+)")
-        if itemString then
-            tooltip:ClearLines()
-            tooltip:SetHyperlink(itemString)
-            numLines = tooltip:NumLines()
-        end
-    end
-
-    if not numLines or numLines == 0 then
-        if cacheKey then tooltipCache.uniqueItem[cacheKey] = false end
-        return false
-    end
-
-    -- Check tooltip lines for "Unique" (but not "Unique-Equipped")
-    for i = 1, numLines do
-        local line = getglobal("GudaScanTooltipTextLeft" .. i)
-        if line then
-            local text = line:GetText()
-            if text then
-                local textLower = string.lower(text)
-                -- Match "unique" but not "unique-equipped"
-                if textLower == "unique" or string.find(textLower, "^unique$") or string.find(textLower, "^unique%s") then
-                    if cacheKey then tooltipCache.uniqueItem[cacheKey] = true end
-                    return true
-                end
-            end
-        end
-    end
-
-    if cacheKey then tooltipCache.uniqueItem[cacheKey] = false end
-    return false
+    return (data.maxCount or 0) > 0
 end
 
 -- Check if an item is equipment (armor, weapon, or other equippable)
@@ -1492,7 +1620,11 @@ function Utils:IsEquipment(itemLink)
 	local itemID = self:ExtractItemID(itemLink)
 	if not itemID then return false end
 
-	local itemName, _, itemRarity, itemLevel, itemCategory, itemType, itemStackCount, itemSubType, itemTexture, itemEquipLoc = self:GetItemInfoSafe(itemID)
+	-- C_Item.GetItemInfo order; see Utils:GetItemInfoByID. 9 = equipLoc,
+	-- 10 = texture (8 and 9 in the stock global, which has no itemLevel).
+	local itemName, _, itemRarity, itemLevel, _, itemType, itemSubType,
+	      itemStackCount, itemEquipLoc, itemTexture = self:GetItemInfoSafe(itemID)
+	local itemCategory = itemType
 
 	-- Check if item has an equip location (most reliable method)
 	if itemEquipLoc and itemEquipLoc ~= "" and itemEquipLoc ~= "INVTYPE_BAG" then
@@ -1520,7 +1652,11 @@ function Utils:IsHerbItem(itemLink)
     local itemID = self:ExtractItemID(itemLink)
     if not itemID then return false end
 
-    local name, _, quality, iLevel, itemCategory, itemType, itemStackCount, itemSubType, itemTexture = self:GetItemInfoSafe(itemID)
+    -- C_Item.GetItemInfo order; see Utils:GetItemInfoByID. Texture is at 10
+    -- here (9 in the stock global); reading 9 here gives equipLoc and would
+    -- break the texture-path routing below.
+    local name, _, quality, iLevel, _, itemType, itemSubType,
+          itemStackCount, _, itemTexture = self:GetItemInfoSafe(itemID)
 
     if not itemTexture then
         return false
@@ -1548,7 +1684,10 @@ function Utils:IsEnchantingItem(itemLink)
     local itemID = self:ExtractItemID(itemLink)
     if not itemID then return false end
 
-    local name, _, quality, iLevel, itemCategory, itemType, itemStackCount, itemSubType, itemTexture = self:GetItemInfoSafe(itemID)
+    -- C_Item.GetItemInfo order; see Utils:GetItemInfoByID. Texture is at 10
+    -- here (9 in the stock global).
+    local name, _, quality, iLevel, _, itemType, itemSubType,
+          itemStackCount, _, itemTexture = self:GetItemInfoSafe(itemID)
 
     -- Explicit English subtype (rare but possible on some servers)
     if itemType == "Enchanting" or itemSubType == "Enchanting" then

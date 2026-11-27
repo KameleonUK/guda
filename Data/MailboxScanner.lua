@@ -75,6 +75,10 @@ function MailboxScanner:ScanMailItemRows(index)
 
             -- Fallback 1: If link/itemID is missing, try GetItemInfo(name) which might be cached now
             if not itemID or not itemLink then
+                -- NOTE: the stock global, deliberately. C_Item.GetItemInfo does not accept
+                -- an item NAME (no name -> ID resolver exists), and a name is all we have
+                -- here. Positions 1 and 2 are name and link in both tuples, so this is
+                -- safe as written.
                 local _, link = GetItemInfo(name)
                 if link then
                     itemLink = link
@@ -105,7 +109,11 @@ function MailboxScanner:ScanMailItemRows(index)
 
             -- If we have a link, try to get more detailed info from cache
             if itemData.link then
-                local itemName, link, itemQuality, iLevel, itemCategory, itemType, itemStackCount, itemSubType, itemTexture, itemEquipLoc, itemSellPrice = addon.Modules.Utils:GetItemInfo(itemData.link)
+                -- C_Item.GetItemInfo order; see Utils:GetItemInfoByID.
+                local itemName, link, itemQuality, iLevel, _, itemType, itemSubType,
+                      itemStackCount, itemEquipLoc, itemTexture, itemSellPrice =
+                      addon.Modules.Utils:GetItemInfo(itemData.link)
+                local itemCategory = itemType
                 if itemName then
                     itemData.name = itemName
                     itemData.quality = itemQuality or itemData.quality
@@ -167,6 +175,10 @@ end
 
 -- Build item data from name/texture/count/quality
 local function BuildSendMailItemData(name, texture, count, quality)
+    -- NOTE: the stock global, deliberately. C_Item.GetItemInfo does not
+    -- accept an item NAME (no name -> ID resolver exists), and a name is all
+    -- a sent-mail attachment gives us. Positions 1 and 2 are name and link
+    -- in both tuples, so this is safe as written.
     local _, link = GetItemInfo(name)
     local itemData = {
         name = name,
@@ -177,7 +189,11 @@ local function BuildSendMailItemData(name, texture, count, quality)
         itemID = addon.Modules.Utils:ExtractItemID(link),
     }
 
-    local itemName, retLink, itemQuality, iLevel, itemCategory, itemType, itemStackCount, itemSubType, itemTexture, itemEquipLoc = addon.Modules.Utils:GetItemInfo(name)
+    -- C_Item.GetItemInfo order; see Utils:GetItemInfoByID.
+    local itemName, retLink, itemQuality, iLevel, _, itemType, itemSubType,
+          itemStackCount, itemEquipLoc, itemTexture =
+          addon.Modules.Utils:GetItemInfo(name)
+    local itemCategory = itemType
     if itemName then
         itemData.link = retLink or itemData.link
         itemData.itemID = addon.Modules.Utils:ExtractItemID(itemData.link) or itemData.itemID
@@ -279,7 +295,11 @@ function MailboxScanner:OnAuctionBid(type, index, bid)
         }
         
         -- Try to get more info if it's in cache
-        local itemName, retLink, itemQuality, iLevel, itemCategory, itemType, itemStackCount, itemSubType, itemTexture, itemEquipLoc, itemSellPrice = addon.Modules.Utils:GetItemInfo(link or name)
+        -- C_Item.GetItemInfo order; see Utils:GetItemInfoByID.
+        local itemName, retLink, itemQuality, iLevel, _, itemType, itemSubType,
+              itemStackCount, itemEquipLoc, itemTexture, itemSellPrice =
+              addon.Modules.Utils:GetItemInfo(link or name)
+        local itemCategory = itemType
         if itemName then
             itemData.link = retLink or itemData.link
             itemData.itemID = addon.Modules.Utils:ExtractItemID(itemData.link) or itemData.itemID
@@ -324,21 +344,12 @@ function MailboxScanner:Initialize()
         return originalPlaceAuctionBid(type, index, bid)
     end
 
-    -- Hook taking items/money (original calls only, DB save handled by MAIL_INBOX_UPDATE)
-    local originalTakeInboxItem = TakeInboxItem
-    TakeInboxItem = function(index, attachmentIndex)
-        return originalTakeInboxItem(index, attachmentIndex)
-    end
-
-    local originalTakeInboxMoney = TakeInboxMoney
-    TakeInboxMoney = function(index)
-        return originalTakeInboxMoney(index)
-    end
-
-    local originalAutoLootMailItem = AutoLootMailItem
-    AutoLootMailItem = function(index)
-        return originalAutoLootMailItem(index)
-    end
+    -- NOTE: TakeInboxItem, TakeInboxMoney and AutoLootMailItem used to be
+    -- hooked here. Each wrapper did nothing but call the original -- the DB
+    -- save is driven by MAIL_INBOX_UPDATE below. Replacing a Blizzard global
+    -- with a pass-through costs a Lua call on every invocation and puts Guda
+    -- in the hook chain of every other mail addon for no benefit, so the
+    -- hooks are gone and the originals are left untouched.
 
     -- Rescan mailbox when server confirms inbox changes (debounced)
     addon.Modules.Events:Register("MAIL_INBOX_UPDATE", function()

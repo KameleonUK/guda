@@ -147,9 +147,10 @@ function DB:Initialize()
 	if Guda_CharDB.settings.autoVendorJunk == nil then
 		Guda_CharDB.settings.autoVendorJunk = true
 	end
-	if Guda_CharDB.settings.whiteItemsJunk == nil then
-		Guda_CharDB.settings.whiteItemsJunk = false
-	end
+	-- whiteItemsJunk removed: the "White Items as Junk" option required a
+	-- tooltip scan per white weapon/armor plus a set of English-only substring
+	-- tests to decide whether an item was "special" enough to keep. Any stale
+	-- value left in SavedVariables is simply ignored.
 	if Guda_CharDB.settings.autoLockSetItems == nil then
 		Guda_CharDB.settings.autoLockSetItems = true
 	end

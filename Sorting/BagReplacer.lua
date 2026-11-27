@@ -10,6 +10,60 @@ BagReplacer.slowMode = false -- true while replacing a bank bag (bank writes are
 
 local C = addon.Constants
 
+--===========================================================================
+-- Run generation
+--
+-- Every deferred step in this module is a Guda_ScheduleTimer closure, and
+-- Guda_ScheduleTimer has no cancel API -- once scheduled, a timer WILL fire.
+-- All the state those closures touch (pendingSlots, bagUpdateCallback, ...)
+-- is file-local and shared by every replacement, so a timer left over from a
+-- finished or aborted run can wake up during the NEXT run and act on it.
+--
+-- Each Execute bumps runID. Every deferred continuation captures the value
+-- current when it was scheduled and returns early if it no longer matches,
+-- which makes a stale timer inert instead of destructive.
+--===========================================================================
+local runID = 0
+
+local function IsStale(myRun)
+    return myRun ~= runID
+end
+
+--===========================================================================
+-- Stage tracing (temporary; see DEBUG_COMMANDS.md)
+--
+-- Bag replacement is a multi-step, timer-driven state machine that mixes
+-- cursor operations with atomic swaps. When it fails partway the symptom is
+-- usually "it worked on the Nth attempt", which means state leaked between
+-- runs. Log every stage boundary with the state we can actually observe, so a
+-- failing run can be compared against a succeeding one.
+--===========================================================================
+local function Trace(stage, plan)
+    if not addon.DEBUG_SORT then return end
+    local cursorKind, cursorID = GetCursorInfo()
+    local parts = "[BagReplacer/TRACE] " .. tostring(stage)
+        .. " | run=" .. tostring(runID)
+        .. " inProgress=" .. tostring(BagReplacer.inProgress)
+        .. " slowMode=" .. tostring(BagReplacer.slowMode)
+        .. " cursor=" .. tostring(cursorKind or "empty")
+        .. (cursorID and (":" .. tostring(cursorID)) or "")
+    if plan then
+        parts = parts
+            .. " | target=" .. tostring(plan.targetBagID)
+            .. " stash=" .. tostring(plan.stashBag) .. "/" .. tostring(plan.stashSlot)
+            .. " newBagID=" .. tostring(plan.newBagItemID)
+            .. " moves=" .. tostring(plan.moves and table.getn(plan.moves) or 0)
+        if plan.targetBagID then
+            local remaining = 0
+            for s = 1, (GetContainerNumSlots(plan.targetBagID) or 0) do
+                if GetContainerItemInfo(plan.targetBagID, s) then remaining = remaining + 1 end
+            end
+            parts = parts .. " targetStillHas=" .. tostring(remaining)
+        end
+    end
+    addon:Print(parts)
+end
+
 -- Time scaler: bank operations need longer debounce/timeout because the server
 -- authoritatively validates every slot write (locks, bag updates) with round-trip delay.
 local function T(seconds)
@@ -71,10 +125,28 @@ replacerFrame:SetScript("OnEvent", function()
     end
 end)
 
+-- Wait for pending locks to clear, then continue.
+--
+-- The evacuation moves are now atomic (C_Container.SwapItems), so the lock
+-- state is meaningful immediately -- check first and continue straight away
+-- when nothing is locked. The old version always slept minDelay before even
+-- looking, because a paired PickupContainerItem left the item on the cursor
+-- and GetContainerItemInfo would not yet reflect the new state.
+--
+-- The minDelay parameter is retained: the cursor-based steps in this module
+-- (pick up new bag, EquipCursorItem) still need settling time, and callers
+-- pass an explicit value for those.
 local function WaitForLocksCleared(callback, timeout, minDelay)
-    minDelay = minDelay or T(0.15)
     timeout = timeout or T(1.5)
-    Guda_ScheduleTimer(minDelay, function()
+
+    -- Capture the run this wait belongs to. Both timers below outlive their
+    -- run when it aborts or finishes early, and the timeout in particular
+    -- calls ClearCursor() -- which would rip the new bag off the cursor of a
+    -- subsequent attempt.
+    local myRun = runID
+
+    local function check()
+        if IsStale(myRun) then return end
         if not AnyPendingLocked() then
             ClearPendingLocks()
             callback()
@@ -82,9 +154,8 @@ local function WaitForLocksCleared(callback, timeout, minDelay)
         end
         waitingForLocks = true
         onLocksCleared = callback
-        local remaining = timeout - minDelay
-        if remaining < 0.3 then remaining = 0.3 end
-        Guda_ScheduleTimer(remaining, function()
+        Guda_ScheduleTimer(timeout, function()
+            if IsStale(myRun) then return end
             if waitingForLocks then
                 waitingForLocks = false
                 onLocksCleared = nil
@@ -93,25 +164,28 @@ local function WaitForLocksCleared(callback, timeout, minDelay)
                 callback()
             end
         end)
-    end)
+    end
+
+    if minDelay and minDelay > 0 then
+        Guda_ScheduleTimer(minDelay, check)
+    else
+        check()
+    end
 end
 
-local BATCH_SIZE = 5 -- moves per batch for evacuation
+-- Evacuation moves are atomic server-side operations, so there is no cursor
+-- window to race and no need to trickle them out. Was BATCH_SIZE = 5.
+local BATCH_SIZE = 100
 
 --===========================================================================
 -- Check if item can go in a specific bag (mirrors SortEngine logic)
 --===========================================================================
-local function CanItemGoInBag(itemLink, targetBagID)
-    if targetBagID == 0 or targetBagID == -1 or targetBagID == -2 then
-        return true
-    end
-    local bagType = addon.Modules.Utils:GetSpecializedBagType(targetBagID)
-    if not bagType then
-        return true
-    end
-    local preferredType = addon.Modules.Utils:GetItemPreferredContainer(itemLink)
-    return preferredType == bagType
-end
+-- NOTE: a CanItemGoInBag copy lived here, mirroring SortEngine's. It was
+-- already unreachable -- BuildEvacuationPlan does its own routing by bucketing
+-- free slots on fs.bagType and matching against
+-- Utils:GetItemPreferredContainer, never calling this. Removed rather than
+-- maintained; both of those helpers now derive from the BagFamily bitmask, so
+-- the routing is locale-correct without it.
 
 --===========================================================================
 -- Build list of free slots across all bags except the target bag
@@ -293,12 +367,23 @@ end
 --===========================================================================
 -- Abort: cleanup on failure
 --===========================================================================
+-- Forward declaration: defined with the BAG_UPDATE wait below, but Abort and
+-- FinalizeReplacement both need it and sit above that point.
+local ClearBagUpdateWait
+
 function BagReplacer:Abort(reason)
     addon:DebugSort("[BagReplacer] Abort: %s", reason or "unknown")
+    Trace("X-abort")
     ClearCursor()
     ClearPendingLocks()
     waitingForLocks = false
     onLocksCleared = nil
+    -- Aborting mid-equip used to leave bagUpdateCallback set, so the NEXT
+    -- attempt's BAG_UPDATE would fire this run's FinalizeReplacement over
+    -- this run's stale plan.
+    ClearBagUpdateWait()
+    -- Retire this run's ID so any timer still in flight becomes inert.
+    runID = runID + 1
     self.inProgress = false
     self.slowMode = false
     if reason then
@@ -314,9 +399,14 @@ end
 -- FinishReplacement: pick up new bag from stash, equip it, handle old bag
 --===========================================================================
 local function FinalizeReplacement(plan)
+    Trace("7-finalize", plan)
     ClearPendingLocks()
     waitingForLocks = false
     onLocksCleared = nil
+    ClearBagUpdateWait()
+    -- Retire this run's ID: the success path leaves just as many uncancellable
+    -- timers in flight as the failure path.
+    runID = runID + 1
     BagReplacer.inProgress = false
     BagReplacer.slowMode = false
     addon:Print(Guda_L["Bag replaced successfully!"])
@@ -345,31 +435,55 @@ end
 local bagUpdateFrame = CreateFrame("Frame")
 local bagUpdateCallback = nil
 local bagUpdateTarget = nil
+local bagUpdateRun = nil
+
+-- Assignment to the forward local declared above. Note this is NOT
+-- `local function` / `function ClearBagUpdateWait()` -- the first would shadow
+-- the forward declaration, the second would create a global and leave the
+-- forward local nil.
+ClearBagUpdateWait = function()
+    bagUpdateFrame:UnregisterEvent("BAG_UPDATE")
+    bagUpdateCallback = nil
+    bagUpdateTarget = nil
+    bagUpdateRun = nil
+end
 
 bagUpdateFrame:SetScript("OnEvent", function()
-    if bagUpdateCallback and arg1 == bagUpdateTarget then
+    -- bagUpdateRun pins this wait to the run that armed it. Without it, a
+    -- BAG_UPDATE arriving for a run that has already finished would fire
+    -- whatever callback happens to be installed now.
+    if bagUpdateCallback and arg1 == bagUpdateTarget and not IsStale(bagUpdateRun) then
         addon:DebugSort("[BagReplacer] BAG_UPDATE received for bag %d", arg1)
-        bagUpdateFrame:UnregisterEvent("BAG_UPDATE")
         local cb = bagUpdateCallback
-        bagUpdateCallback = nil
-        bagUpdateTarget = nil
+        local myRun = bagUpdateRun
+        ClearBagUpdateWait()
         -- Small delay to let all related events settle
-        Guda_ScheduleTimer(T(0.15), cb)
+        Guda_ScheduleTimer(T(0.15), function()
+            if IsStale(myRun) then return end
+            cb()
+        end)
     end
 end)
 
 local function WaitForBagUpdate(targetBagID, callback)
+    local myRun = runID
     bagUpdateCallback = callback
     bagUpdateTarget = targetBagID
+    bagUpdateRun = myRun
     bagUpdateFrame:RegisterEvent("BAG_UPDATE")
-    -- Safety timeout
+
+    -- Safety timeout. This timer cannot be cancelled, so it must verify that
+    -- the wait it is timing out is still the one it armed. Checking only
+    -- `bagUpdateCallback` was the bug behind "bag swap works on the 3rd try":
+    -- a leftover timer from a previous attempt saw the CURRENT attempt's
+    -- callback installed, unregistered BAG_UPDATE, and ran that callback
+    -- early -- finalizing a replacement the server had not yet confirmed.
     Guda_ScheduleTimer(T(1.5), function()
-        if bagUpdateCallback then
+        if IsStale(myRun) then return end
+        if bagUpdateCallback and bagUpdateRun == myRun then
             addon:DebugSort("[BagReplacer] BAG_UPDATE timeout for bag %d, proceeding", targetBagID)
-            bagUpdateFrame:UnregisterEvent("BAG_UPDATE")
             local cb = bagUpdateCallback
-            bagUpdateCallback = nil
-            bagUpdateTarget = nil
+            ClearBagUpdateWait()
             cb()
         end
     end)
@@ -386,17 +500,24 @@ function BagReplacer:FinishReplacement(invSlot, plan)
     end
 
     -- Pick up new bag from stash
+    Trace("4-beforePickupNewBag", plan)
     PickupContainerItem(stashBag, stashSlot)
     AddPendingLock(stashBag, stashSlot)
 
     -- Wait briefly for pickup, then equip
+    local myRun = runID
     Guda_ScheduleTimer(T(0.15), function()
+        -- A stale copy of this timer would call EquipCursorItem on whatever
+        -- the user happens to be holding.
+        if IsStale(myRun) then return end
+        Trace("5-afterPickupNewBag", plan)
         if CursorHasItem and CursorHasItem() then
             addon:DebugSort("[BagReplacer] Equipping new bag to invSlot %d", invSlot)
             EquipCursorItem(invSlot)
 
             -- Wait for BAG_UPDATE to confirm server processed the bag change
             WaitForBagUpdate(targetBagID, function()
+                Trace("6-afterEquip", plan)
                 if CursorHasItem and CursorHasItem() then
                     addon:DebugSort("[BagReplacer] Old bag on cursor, finding free slot to place it")
                     -- Old bag is on cursor - try to find a free slot for it
@@ -440,6 +561,7 @@ function BagReplacer:ExecuteNextBatch(plan, index, invSlot)
     -- All moves done - finish replacement
     if index > totalMoves then
         addon:DebugSort("[BagReplacer] All %d moves complete, finishing replacement", totalMoves)
+        Trace("3-evacuationDone", plan)
         self:FinishReplacement(invSlot, plan)
         return
     end
@@ -469,9 +591,10 @@ function BagReplacer:ExecuteNextBatch(plan, index, invSlot)
         if sourceTexture then
             local _, _, sLocked = GetContainerItemInfo(move.fromBag, move.fromSlot)
             if not sLocked then
-                PickupContainerItem(move.fromBag, move.fromSlot)
-                PickupContainerItem(move.toBag, move.toSlot)
-                ClearCursor()
+                -- Atomic server-side swap: no cursor step, so the item cannot
+                -- be stranded mid-move and the destination cannot be clobbered
+                -- by a mistimed second pickup.
+                C_Container.SwapItems(move.fromBag, move.fromSlot, move.toBag, move.toSlot)
                 AddPendingLock(move.fromBag, move.fromSlot)
                 AddPendingLock(move.toBag, move.toSlot)
                 moved = moved + 1
@@ -505,6 +628,9 @@ end
 --===========================================================================
 function BagReplacer:Execute(targetBagID, invSlot, isBank)
     addon:DebugSort("[BagReplacer] Execute: targetBagID=%d, invSlot=%d, isBank=%s", targetBagID, invSlot, tostring(isBank))
+    -- State at entry. If attempt N+1 succeeds where N failed, the difference
+    -- shows up here.
+    Trace("0-enter")
 
     -- Guard: already in progress
     if self.inProgress then
@@ -556,28 +682,124 @@ function BagReplacer:Execute(targetBagID, invSlot, isBank)
         return -- cursor untouched, user keeps holding new bag
     end
 
-    -- Start replacement
+    -- Start replacement.
+    --
+    -- Claim a fresh run ID and wipe any state a previous run left behind.
+    -- Timers from that run are still in flight and cannot be cancelled, but
+    -- they now carry a stale ID and will no-op instead of interfering.
+    runID = runID + 1
+    local myRun = runID
+    ClearPendingLocks()
+    waitingForLocks = false
+    onLocksCleared = nil
+    ClearBagUpdateWait()
+
     self.inProgress = true
     self.slowMode = isBank and true or false
+    plan.targetBagID = targetBagID
+    plan.runID = myRun
+    Trace("1-planBuilt", plan)
     addon:Print(string.format("Replacing bag: moving %d items...", plan.itemCount))
     addon:DebugSort("[BagReplacer] Starting replacement: %d moves, stash at bag%d/slot%d", table.getn(plan.moves), plan.stashBag, plan.stashSlot)
 
-    -- Step 1: Stash the new bag from cursor into the reserved free slot
-    addon:DebugSort("[BagReplacer] Stashing cursor item to bag%d/slot%d", plan.stashBag, plan.stashSlot)
+    -- Step 1: Stash the new bag from cursor into the reserved free slot.
+    --
+    -- Pre-flight checks first. PickupContainerItem SWAPS the cursor contents
+    -- with the slot, so it silently does the wrong thing if the cursor is
+    -- empty or the reserved slot has been filled since the plan was built.
+    -- Both used to surface as the same unhelpful "could not stash new bag".
+    if not (CursorHasItem and CursorHasItem()) then
+        self.inProgress = false
+        runID = runID + 1 -- retire this run; nothing was moved
+        addon:Print("Bag replacement failed: no bag on the cursor. Pick up the replacement bag first.")
+        return
+    end
+
+    -- Record which item is on the cursor BEFORE dropping it. The engine may
+    -- place it in a different slot than we ask for, so verification has to
+    -- search for this specific itemID rather than trusting plan.stashSlot.
+    local cursorKind, cursorItemID = GetCursorInfo()
+    if cursorKind == "item" then
+        plan.newBagItemID = cursorItemID
+    end
+
+    local occupied = GetContainerItemInfo(plan.stashBag, plan.stashSlot)
+    if occupied then
+        self.inProgress = false
+        runID = runID + 1 -- retire this run; nothing was moved
+        addon:Print(string.format(
+            "Bag replacement failed: the slot reserved for the new bag (bag %d slot %d) is no longer empty. Try again.",
+            plan.stashBag, plan.stashSlot))
+        return
+    end
+
+    addon:DebugSort("[BagReplacer] Stashing cursor item to bag%d/slot%d (cursorHasItem=%s, slotEmpty=%s, stashBagFamily=%s)",
+        plan.stashBag, plan.stashSlot,
+        tostring(CursorHasItem and CursorHasItem()),
+        tostring(GetContainerItemInfo(plan.stashBag, plan.stashSlot) == nil),
+        tostring(addon.Modules.Utils:GetBagFamily(plan.stashBag)))
     PickupContainerItem(plan.stashBag, plan.stashSlot)
     -- This places cursor item (new bag) into stashSlot
     AddPendingLock(plan.stashBag, plan.stashSlot)
 
-    -- Wait for stash to complete, then start evacuating
+    -- Wait for stash to complete, then start evacuating.
+    -- Explicit minDelay: this follows a CURSOR-based PickupContainerItem, not
+    -- an atomic swap, so the slot genuinely needs settling time before
+    -- GetContainerItemInfo reflects the drop.
     WaitForLocksCleared(function()
-        -- Verify the new bag was stashed
+        -- Verify the new bag was stashed.
+        --
+        -- Do NOT assume it landed in plan.stashSlot. PickupContainerItem with a
+        -- full cursor asks the engine to place the item, and the engine picks
+        -- its own destination within the bag -- observed dropping into slot 24
+        -- when slot 23 was requested and empty. The old code checked only the
+        -- requested slot, so a perfectly successful stash was reported as
+        -- "could not stash new bag" and the whole replacement aborted.
+        --
+        -- Find where it actually went by locating the bag we just dropped.
+        if plan.newBagItemID and not GetContainerItemInfo(plan.stashBag, plan.stashSlot) then
+            local relocated = nil
+            for s = 1, (GetContainerNumSlots(plan.stashBag) or 0) do
+                local info = C_Container.GetContainerItemInfo(plan.stashBag, s)
+                if info and info.itemID == plan.newBagItemID then
+                    relocated = s
+                    break
+                end
+            end
+            if relocated then
+                addon:DebugSort("[BagReplacer] Stash landed in slot %d, not requested %d - adopting it",
+                    relocated, plan.stashSlot)
+                local freedSlot = plan.stashSlot
+                plan.stashSlot = relocated
+
+                -- The engine chose a slot the evacuation plan may already be
+                -- targeting. Redirect any such move to the slot we reserved and
+                -- did not use, or the evacuated item would land on top of the
+                -- new bag.
+                for _, mv in ipairs(plan.moves) do
+                    if mv.toBag == plan.stashBag and mv.toSlot == relocated then
+                        addon:DebugSort("[BagReplacer] Move to bag%d/slot%d collides with stash - redirecting to slot %d",
+                            mv.toBag, mv.toSlot, freedSlot)
+                        mv.toSlot = freedSlot
+                    end
+                end
+            end
+        end
+
         local stashTexture = GetContainerItemInfo(plan.stashBag, plan.stashSlot)
         if not stashTexture then
-            BagReplacer:Abort("Bag replacement failed: could not stash new bag.")
+            -- Genuinely nowhere to be found in that bag.
+            -- Note Abort() calls ClearCursor(), which in 1.12 returns a held
+            -- item to where it came from rather than destroying it, so the bag
+            -- is not lost.
+            BagReplacer:Abort(string.format(
+                "Bag replacement failed: could not place the new bag into bag %d. Your bag has been returned - nothing was moved.",
+                plan.stashBag))
             return
         end
         addon:DebugSort("[BagReplacer] Stash confirmed, beginning evacuation")
+        Trace("2-stashConfirmed", plan)
         -- Begin moving items out of target bag
         BagReplacer:ExecuteNextBatch(plan, 1, invSlot)
-    end)
+    end, nil, T(0.15))
 end

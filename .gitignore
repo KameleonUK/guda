@@ -5,3 +5,10 @@ NUL
 temp
 Tooltip_OG.lua
 ItemButton_OG.lua
+# Working material, not shipped with the addon
+ClassicAPI-Plan.html
+PERF_BASELINE.md
+DEBUG_COMMANDS.md
+
+# Pre-change backup zips (kept in the AddOns root, but just in case)
+*-pre-ClassicAPI*.zip

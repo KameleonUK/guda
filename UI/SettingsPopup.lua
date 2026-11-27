@@ -164,6 +164,10 @@ function Guda_SettingsPopup_OnShow(self)
     if showQualityBorderOther == nil then
         showQualityBorderOther = true
     end
+    local showNewItemGlow = Guda.Modules.DB:GetSetting("showNewItemGlow")
+    if showNewItemGlow == nil then
+        showNewItemGlow = true
+    end
     local showSearchBar = Guda.Modules.DB:GetSetting("showSearchBar")
     if showSearchBar == nil then
         showSearchBar = true
@@ -197,6 +201,7 @@ function Guda_SettingsPopup_OnShow(self)
     local hideBordersCheckbox = getglobal("Guda_SettingsPopup_HideBordersCheckbox")
     local qualityBorderEquipmentCheckbox = getglobal("Guda_SettingsPopup_QualityBorderEquipmentCheckbox")
     local qualityBorderOtherCheckbox = getglobal("Guda_SettingsPopup_QualityBorderOtherCheckbox")
+    local newItemGlowCheckbox = getglobal("Guda_SettingsPopup_NewItemGlowCheckbox")
     local showSearchBarCheckbox = getglobal("Guda_SettingsPopup_ShowSearchBarCheckbox")
     local showQuestBarCheckbox = getglobal("Guda_SettingsPopup_ShowQuestBarCheckbox")
     local hoverBaglineCheckbox = getglobal("Guda_SettingsPopup_HoverBaglineCheckbox")
@@ -279,6 +284,10 @@ function Guda_SettingsPopup_OnShow(self)
         qualityBorderOtherCheckbox:SetChecked(showQualityBorderOther and 1 or 0)
     end
 
+    if newItemGlowCheckbox then
+        newItemGlowCheckbox:SetChecked(showNewItemGlow and 1 or 0)
+    end
+
     if showSearchBarCheckbox then
         showSearchBarCheckbox:SetChecked(showSearchBar and 1 or 0)
     end
@@ -331,14 +340,6 @@ function Guda_SettingsPopup_OnShow(self)
     if autoVendorJunk == nil then autoVendorJunk = true end
     if autoVendorJunkCheckbox then
         autoVendorJunkCheckbox:SetChecked(autoVendorJunk and 1 or 0)
-    end
-
-    -- White Items as Junk checkbox
-    local whiteItemsJunkCheckbox = getglobal("Guda_SettingsPopup_WhiteItemsJunkCheckbox")
-    local whiteItemsJunk = Guda.Modules.DB:GetSetting("whiteItemsJunk")
-    if whiteItemsJunk == nil then whiteItemsJunk = false end
-    if whiteItemsJunkCheckbox then
-        whiteItemsJunkCheckbox:SetChecked(whiteItemsJunk and 1 or 0)
     end
 
     -- Auto Loot checkbox
@@ -941,6 +942,49 @@ function Guda_SettingsPopup_QualityBorderOtherCheckbox_OnClick(self)
     local bankFrame = getglobal("Guda_BankFrame")
     if bankFrame and bankFrame:IsShown() then
         Guda.Modules.BankFrame:Update()
+    end
+end
+
+-- New Item Glow Checkbox OnLoad
+function Guda_SettingsPopup_NewItemGlowCheckbox_OnLoad(self)
+    local text = getglobal(self:GetName().."Text")
+    if text then
+        text:SetText(Guda_L["New Item Glow"])
+
+        -- Increase font size
+        local font, _, flags = text:GetFont()
+        if font then
+            text:SetFont(font, 13, flags)
+        end
+    end
+
+    -- Tooltip
+    self.tooltipText = L_NEW_ITEM_GLOW_TT
+
+    local showGlow = true
+    if Guda and Guda.Modules and Guda.Modules.DB then
+        showGlow = Guda.Modules.DB:GetSetting("showNewItemGlow")
+        if showGlow == nil then
+            showGlow = true
+        end
+    end
+
+    self:SetChecked(showGlow and 1 or 0)
+end
+
+-- New Item Glow Checkbox OnClick
+function Guda_SettingsPopup_NewItemGlowCheckbox_OnClick(self)
+    local isChecked = self:GetChecked() == 1
+
+    -- Save setting
+    if Guda and Guda.Modules and Guda.Modules.DB then
+        Guda.Modules.DB:SetSetting("showNewItemGlow", isChecked)
+    end
+
+    -- Update bag frame (bank is unaffected - C_NewItems doesn't track bank slots)
+    local bagFrame = getglobal("Guda_BagFrame")
+    if bagFrame and bagFrame:IsShown() then
+        Guda.Modules.BagFrame:Update()
     end
 end
 
@@ -1674,53 +1718,8 @@ function Guda_SettingsPopup_AutoCloseBagsCheckbox_OnClick(self)
     end
 end
 
--- White Items as Junk Checkbox OnLoad
-function Guda_SettingsPopup_WhiteItemsJunkCheckbox_OnLoad(self)
-    local text = getglobal(self:GetName().."Text")
-    if text then
-        text:SetText(Guda_L["White Items as Junk"])
-
-        local font, _, flags = text:GetFont()
-        if font then
-            text:SetFont(font, 13, flags)
-        end
-    end
-
-    self.tooltipText = Guda_L["Treat white (common) equippable items as junk. They will be dimmed and auto-sold if auto-sell is enabled."]
-
-    local enabled = false
-    if Guda and Guda.Modules and Guda.Modules.DB then
-        enabled = Guda.Modules.DB:GetSetting("whiteItemsJunk")
-        if enabled == nil then enabled = false end
-    end
-
-    self:SetChecked(enabled and 1 or 0)
-end
-
--- White Items as Junk Checkbox OnClick
-function Guda_SettingsPopup_WhiteItemsJunkCheckbox_OnClick(self)
-    local isChecked = self:GetChecked() == 1
-
-    if Guda and Guda.Modules and Guda.Modules.DB then
-        Guda.Modules.DB:SetSetting("whiteItemsJunk", isChecked)
-    end
-
-    -- Clear item detection cache so junk status is re-evaluated
-    if Guda.Modules.ItemDetection and Guda.Modules.ItemDetection.ClearCache then
-        Guda.Modules.ItemDetection:ClearCache()
-    end
-
-    -- Update bag and bank frames
-    local bagFrame = getglobal("Guda_BagFrame")
-    if bagFrame and bagFrame:IsShown() then
-        Guda.Modules.BagFrame:Update()
-    end
-
-    local bankFrame = getglobal("Guda_BankFrame")
-    if bankFrame and bankFrame:IsShown() then
-        Guda.Modules.BankFrame:Update()
-    end
-end
+-- (The "White Items as Junk" checkbox handlers were removed along with the
+-- setting itself -- see Core/ItemDetection.lua DetectJunk.)
 
 -- Theme Dropdown (Blizzard UIDropDownMenu)
 local themeOptions = {
@@ -1767,6 +1766,34 @@ function Guda_SettingsPopup_UsePfUITransparencyCheckbox_OnClick(self)
     end
 end
 
+-- Make the dropdown's TEXT area clickable, not just the little arrow button.
+--
+-- UIDropDownMenuTemplate renders the current selection as a FontString, which
+-- cannot receive clicks, so only the ~16px arrow opens the menu. Overlay a
+-- transparent button across the text and forward its clicks to the arrow.
+--
+-- Anchored between the left and right texture edges so it covers the visible
+-- box without swallowing clicks meant for the arrow itself.
+local function MakeDropdownTextClickable(dropdown)
+    if not dropdown or dropdown.gudaClickCatcher then return end
+
+    local arrow = getglobal(dropdown:GetName() .. "Button")
+    if not arrow then return end
+
+    local catcher = CreateFrame("Button", nil, dropdown)
+    catcher:SetPoint("TOPLEFT", dropdown, "TOPLEFT", 16, -2)
+    catcher:SetPoint("BOTTOMRIGHT", arrow, "BOTTOMLEFT", 0, 2)
+    -- Sit above the template's own textures but below the arrow.
+    catcher:SetFrameLevel(dropdown:GetFrameLevel() + 1)
+    catcher:SetScript("OnClick", function()
+        -- Drive the real button so all of Blizzard's menu state
+        -- (UIDROPDOWNMENU_OPEN_MENU, level tracking) stays consistent.
+        arrow:Click()
+    end)
+
+    dropdown.gudaClickCatcher = catcher
+end
+
 local function Guda_ThemeDropdown_Initialize()
     local currentTheme = Guda.Modules.DB:GetSetting("theme") or "guda"
     for _, option in ipairs(themeOptions) do
@@ -1796,6 +1823,8 @@ function Guda_SettingsPopup_ThemeDropdown_OnLoad(self)
     label:SetPoint("BOTTOMLEFT", self, "TOPLEFT", 20, 2)
     label:SetText(Guda_L["Theme"])
     label:SetTextColor(1, 0.82, 0, 1)
+
+    MakeDropdownTextClickable(self)
 end
 
 -- Apply selected theme
@@ -1914,6 +1943,8 @@ function Guda_SettingsPopup_BagViewDropdown_OnLoad(self)
     label:SetPoint("BOTTOMLEFT", self, "TOPLEFT", 20, 2)
     label:SetText(Guda_L["Bag View"])
     label:SetTextColor(1, 0.82, 0, 1)
+
+    MakeDropdownTextClickable(self)
 end
 
 -- Bank View Dropdown
@@ -1953,6 +1984,8 @@ function Guda_SettingsPopup_BankViewDropdown_OnLoad(self)
     label:SetPoint("BOTTOMLEFT", self, "TOPLEFT", 20, 2)
     label:SetText(Guda_L["Bank View"])
     label:SetTextColor(1, 0.82, 0, 1)
+
+    MakeDropdownTextClickable(self)
 end
 
 -- Reverse Stack Sort Checkbox OnLoad
@@ -2773,8 +2806,12 @@ local function GetRuleRowFrame(index)
             if info and info.itemID then
                 -- Fill the value box with the item ID
                 editorRules[idx].value = tostring(info.itemID)
-                -- Update icon
-                local _, _, _, _, _, _, _, _, _, texture = GetItemInfo(info.link or info.itemID)
+                -- Update icon. Position 10 is the icon path in
+                -- C_Item.GetItemInfo's order (9 in the stock global's). The
+                -- real fault here was passing a link: GetItemInfo(link)
+                -- returns nil on this client, so no icon was ever resolved.
+                local _, _, _, _, _, _, _, _, _, texture =
+                    addon.Modules.Utils:GetItemInfoByID(info.itemID)
                 if texture then
                     this.icon:SetTexture(texture)
                     this.icon:Show()
@@ -2797,7 +2834,11 @@ local function GetRuleRowFrame(index)
                 local info = Guda_GetCursorItemInfo()
                 if info and info.itemID then
                     editorRules[idx].value = tostring(info.itemID)
-                    local _, _, _, _, _, _, _, _, _, texture = GetItemInfo(info.link or info.itemID)
+                    -- Position 10 is the icon path in C_Item.GetItemInfo's
+                    -- order (9 in the stock global's). The real fault here
+                    -- was passing a link, which GetItemInfo rejects.
+                    local _, _, _, _, _, _, _, _, _, texture =
+                        addon.Modules.Utils:GetItemInfoByID(info.itemID)
                     if texture then
                         this.icon:SetTexture(texture)
                         this.icon:Show()
@@ -2941,7 +2982,11 @@ function Guda_CategoryEditor_UpdateRulesDisplay()
                         -- Update icon if value is a valid item ID
                         local itemID = tonumber(rule.value)
                         if itemID and itemID > 0 then
-                            local _, _, _, _, _, _, _, _, _, texture = GetItemInfo(itemID)
+                            -- Position 10 is the icon path in
+                            -- C_Item.GetItemInfo's order (equipLoc in the
+                            -- stock global's).
+                            local _, _, _, _, _, _, _, _, _, texture =
+                                addon.Modules.Utils:GetItemInfoByID(itemID)
                             if texture then
                                 row.dropZone.icon:SetTexture(texture)
                                 row.dropZone.icon:Show()

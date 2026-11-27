@@ -85,22 +85,37 @@ local function GetCursorItemCategory()
         addon:Debug("GetCursorItemCat: BAIL - info=%s itemID=%s catMgr=%s", tostring(info ~= nil), tostring(info and info.itemID), tostring(addon.Modules.CategoryManager ~= nil))
         return nil
     end
-    local itemName, itemLink, itemQuality, itemLevel, itemMinLevel, itemType, itemSubType, itemStackCount, itemEquipLoc, itemTexture
-    if info.link then
-        itemName, itemLink, itemQuality, itemLevel, itemMinLevel, itemType, itemSubType, itemStackCount, itemEquipLoc, itemTexture = GetItemInfo(info.link)
+    -- Query by itemID, not by link: GetItemInfo(link) returns nil on this
+    -- client, so the old code here never resolved anything -- that, not the
+    -- field order, was the actual bug. Routed through GetItemInfoByID for the
+    -- shared cache and C_Item.GetItemInfo's 18-value order.
+    -- `skip` rather than a bare `_`: in Lua 5.0 an undeclared name in a
+    -- multiple assignment writes a GLOBAL.
+    local itemName, itemQuality, itemLevel, itemMinLevel, itemType, itemSubType,
+          itemStackCount, itemEquipLoc, itemTexture, classID, subclassID, skip
+    if info.itemID then
+        itemName, skip, itemQuality, itemLevel, itemMinLevel, itemType, itemSubType,
+        itemStackCount, itemEquipLoc, itemTexture, skip, classID, subclassID =
+            addon.Modules.Utils:GetItemInfoByID(info.itemID)
     end
     addon:Debug("GetCursorItemCat: itemName=%s itemType=%s", tostring(itemName), tostring(itemType))
     if not itemName then return nil end
+    -- class/type/subclass naming MUST match Data/BagScanner.lua:ScanSlot --
+    -- CategoryManager reads itemData.class, itemData.type and
+    -- itemData.subclass, not the camelCase names this table used before.
     local itemData = {
         link = info.link,
         itemID = info.itemID,
         name = itemName,
         quality = itemQuality or 0,
         class = itemType or "",
-        subClass = itemSubType or "",
-        equipLoc = itemEquipLoc or "",
+        type = itemType or "",
+        classID = classID,
+        subclassID = subclassID,
+        subclass = itemSubType or "",
+        equipSlot = itemEquipLoc or "",
         stackCount = itemStackCount or 1,
-        level = itemLevel or 0,
+        iLevel = itemLevel or 0,
         minLevel = itemMinLevel or 0,
         texture = itemTexture,
     }
@@ -365,6 +380,39 @@ local function StopDropTargetGlow(button)
     if button.dropGlowDriver then button.dropGlowDriver:Hide() end
     button.isDropTarget = false
     button.dropTargetCategoryId = nil
+end
+
+-- Pulsing quality-colored glow for items C_NewItems flags as picked-up-but-
+-- unseen. Same solid-texture/additive-blend/OnUpdate-sine-wave shape as
+-- EnsureDropTargetGlow above, colored per-item instead of a fixed green.
+local function EnsureNewItemGlow(button, r, g, b)
+    if not button.newItemGlow then
+        local g2 = button:CreateTexture(nil, "OVERLAY")
+        g2:SetBlendMode("ADD")
+        g2:SetAllPoints(button)
+        button.newItemGlow = g2
+
+        local driver = CreateFrame("Frame", nil, button)
+        driver._t = 0
+        driver:SetScript("OnUpdate", function()
+            this._t = this._t + arg1
+            local phase = (math.sin(this._t * 5.24) + 1) * 0.5
+            if this:GetParent().newItemGlow then
+                this:GetParent().newItemGlow:SetAlpha(0.15 + phase * 0.30)
+            end
+        end)
+        button.newItemGlowDriver = driver
+    end
+    button.newItemGlow:SetTexture(r, g, b, 1)
+    button.newItemGlow:ClearAllPoints()
+    button.newItemGlow:SetAllPoints(button)
+    button.newItemGlow:Show()
+    button.newItemGlowDriver:Show()
+end
+
+local function StopNewItemGlow(button)
+    if button.newItemGlow then button.newItemGlow:Hide() end
+    if button.newItemGlowDriver then button.newItemGlowDriver:Hide() end
 end
 
 -- Use shared tooltip from Utils module (retrieved on-demand to ensure Utils is loaded)
@@ -892,19 +940,14 @@ local function Guda_ItemButton_UpdateUsableTint(self, cacheOnly)
 		return
 	end
 
-	-- Use cached detection from ItemDetection module (avoids duplicate tooltip scans)
+	-- IsUnusable is now a direct C_PlayerInfo.CanUseItem call, so there is no
+	-- cold-cache penalty and nothing to defer. The cacheOnly parameter is
+	-- accepted but ignored -- it existed only because the old tooltip-scan
+	-- implementation could block 50-500ms per uncached item, which forced the
+	-- layout path to skip tinting and a deferred sweep to fill it in later.
 	local unusable = false
 	if self.itemData and addon.Modules.ItemDetection then
-		if cacheOnly then
-			local cached = addon.Modules.ItemDetection:IsUnusableCached(self.itemData)
-			if cached == nil then
-				-- Unknown; leave untinted. Deferred pass fills this in later.
-				return
-			end
-			unusable = cached
-		else
-			unusable = addon.Modules.ItemDetection:IsUnusable(self.itemData, self.bagID, self.slotID)
-		end
+		unusable = addon.Modules.ItemDetection:IsUnusable(self.itemData, self.bagID, self.slotID)
 	end
 
 	-- Ensure overlay exists (created in OnLoad, but be defensive)
@@ -1454,6 +1497,7 @@ local function ResetButtonVisualState(self)
     if self.unusableOverlay then self.unusableOverlay:Hide() end
     HideJunkIcon(self)
     if self.categoryMarkIcon then self.categoryMarkIcon:Hide() end
+    StopNewItemGlow(self)
     local chargesText = getglobal(self:GetName().."_Charges")
     if chargesText then chargesText:Hide() end
 
@@ -1518,7 +1562,9 @@ local function GetItemDisplayInfo(bagID, slotID, itemData, isReadOnly)
             local link = GetContainerItemLink(bagID, slotID)
             if link then
                 hasItem = true
-                local _, _, _, _, _, _, _, _, itemTexture = GetItemInfo(link)
+                -- 10 = texture in C_Item.GetItemInfo order (9 in the stock
+                -- global). C_Item.GetItemInfo accepts a link directly.
+                local _, _, _, _, _, _, _, _, _, itemTexture = C_Item.GetItemInfo(link)
                 displayTexture = itemTexture
                 displayCount = 1
             end
@@ -2037,16 +2083,25 @@ function Guda_ItemButton_SetItem(self, bagID, slotID, itemData, isBank, otherCha
     if not self.isReadOnly and bagID and slotID and self.hasItem then
         -- Query live game state for metadata
         -- Special handling for bank main bag (bagID == -1) which uses inventory slot API
+        local liveItemID
         if self.isBank and bagID == -1 then
             local invSlot = 39 + slotID
             itemLink = GetInventoryItemLink("player", invSlot)
             isLocked = IsInventoryItemLocked(invSlot)
+            liveItemID = addon.Modules.Utils:ExtractItemID(itemLink)
             -- Quality will be determined from GetItemInfo below
         else
-            local _, _, locked, quality = GetContainerItemInfo(bagID, slotID)
-            itemLink = GetContainerItemLink(bagID, slotID)
-            itemQuality = quality
-            isLocked = locked
+            -- ClassicAPI: one call replaces GetContainerItemInfo +
+            -- GetContainerItemLink + an itemID parse, and its quality is
+            -- authoritative (vanilla's tuple quality was unreliable, which is
+            -- why this function used to re-derive it from GetItemInfo below).
+            local info = C_Container.GetContainerItemInfo(bagID, slotID)
+            if info then
+                itemLink = info.hyperlink
+                itemQuality = info.quality
+                isLocked = info.isLocked
+                liveItemID = info.itemID
+            end
         end
 
         -- Fall back to itemData.quality if live query returned nil (timing issue on bank open)
@@ -2056,24 +2111,46 @@ function Guda_ItemButton_SetItem(self, bagID, slotID, itemData, isBank, otherCha
 
         -- Ensure itemData is populated for live items (needed for ItemDetection)
         if itemLink then
-            local itemName, _, itemRarity, itemLevel, itemMinLevel, itemType, itemSubType, itemStackCount, itemEquipLoc, itemTexture = GetItemInfo(itemLink)
-            -- Always prefer GetItemInfo quality — GetContainerItemInfo often
-            -- returns wrong quality (e.g. 1/white) for epic tokens in TurtleWoW 1.12
-            if itemRarity then
+            -- Pass the ITEM ID, not the link: GetItemInfo(link) returns nil on
+            -- this client. The previous code passed itemLink here, so this
+            -- lookup always failed and every field below silently fell back.
+            -- `skip` rather than a bare `_`: in Lua 5.0 an undeclared
+            -- name in a multiple assignment writes a GLOBAL.
+            local itemName, itemRarity, itemLevel, itemType, itemSubType,
+                  itemStackCount, itemEquipLoc, itemTexture, classID, subclassID, skip
+            if liveItemID then
+                itemName, skip, itemRarity, itemLevel, skip, itemType, itemSubType,
+                itemStackCount, itemEquipLoc, itemTexture, skip, classID, subclassID =
+                    addon.Modules.Utils:GetItemInfoByID(liveItemID)
+            end
+            -- Prefer the container-info quality (now trustworthy); fall back to
+            -- GetItemInfo's rarity only when the container had none.
+            if itemQuality == nil and itemRarity then
                 itemQuality = itemRarity
             end
             if itemQuality == nil and itemData and itemData.quality then
                 itemQuality = itemData.quality
             end
+            -- Field mapping MUST match Data/BagScanner.lua:ScanSlot, which is
+            -- the other producer of itemData. Both set class and type from
+            -- C_Item.GetItemInfo's itemType (position 6); neither tuple has a
+            -- separate "category" field. This block never ran before anyway,
+            -- because it passed a link and GetItemInfo(link) returns nil.
             if not itemData then
                 -- Create new itemData
                 if itemName then
                     itemData = {
                         link = itemLink,
+                        itemID = liveItemID,
                         name = itemName,
-                        quality = itemRarity or itemQuality or 0,
+                        quality = itemQuality or itemRarity or 0,
                         class = itemType,
+                        type = itemType,
+                        classID = classID,
+                        subclassID = subclassID,
                         subclass = itemSubType,
+                        equipSlot = itemEquipLoc,
+                        iLevel = itemLevel,
                         texture = itemTexture,
                         count = 1,
                     }
@@ -2083,9 +2160,13 @@ function Guda_ItemButton_SetItem(self, bagID, slotID, itemData, isBank, otherCha
                 -- ALWAYS update itemData.link with live link to ensure correct detection after swaps
                 -- This is critical: cached itemData might have stale link from before a swap
                 itemData.link = itemLink
+                if liveItemID then itemData.itemID = liveItemID end
                 -- Update other fields only if missing
-                if itemData.quality == nil then itemData.quality = itemRarity or itemQuality or 0 end
+                if itemData.quality == nil then itemData.quality = itemQuality or itemRarity or 0 end
                 if not itemData.class and itemType then itemData.class = itemType end
+                if not itemData.type and itemType then itemData.type = itemType end
+                if not itemData.classID and classID then itemData.classID = classID end
+                if not itemData.subclassID and subclassID then itemData.subclassID = subclassID end
                 if not itemData.subclass and itemSubType then itemData.subclass = itemSubType end
                 if not itemData.name and itemName then itemData.name = itemName end
                 self.itemData = itemData
@@ -2262,6 +2343,32 @@ function Guda_ItemButton_SetItem(self, bagID, slotID, itemData, isBank, otherCha
             if not borderApplied then
                 ResetSlotBorder(self)
                 HideInnerShadow(self.innerShadow)
+            end
+
+            -- "New item" pulsing glow (C_NewItems). Bags only (0-4) - the API
+            -- doesn't track bank slots. Skipped for other-character/read-only
+            -- views since C_NewItems only knows this session's own bags.
+            local showNewItemGlow = true
+            if Utils and Utils.SafeCall then
+                showNewItemGlow = Utils:SafeCall("DB", "GetSetting", "showNewItemGlow")
+            end
+            if showNewItemGlow == nil then showNewItemGlow = true end
+
+            local isNewItem = false
+            if showNewItemGlow and not self.isBank and not self.otherChar and not self.isReadOnly
+                and self.hasItem and bagID and bagID >= 0 and bagID <= 4 and slotID
+                and C_NewItems and C_NewItems.IsNewItem then
+                isNewItem = C_NewItems.IsNewItem(bagID, slotID)
+            end
+
+            if isNewItem then
+                local r, g, b = 1, 1, 1
+                if itemQuality and Utils and Utils.GetQualityColor then
+                    r, g, b = Utils:GetQualityColor(itemQuality)
+                end
+                EnsureNewItemGlow(self, r, g, b)
+            else
+                StopNewItemGlow(self)
             end
 		end
 
@@ -2554,6 +2661,15 @@ function Guda_ItemButton_OnEnter(self)
 	else
 		-- For live mode: use SetBagItem for all bags
 		GameTooltip:SetBagItem(self.bagID, self.slotID)
+
+		-- Seeing the tooltip counts as "seen" - clear the new-item glow
+		-- (C_NewItems only tracks bags 0-4, matching EnsureNewItemGlow's gate)
+		if self.bagID and self.bagID >= 0 and self.bagID <= 4 and self.slotID
+			and C_NewItems and C_NewItems.IsNewItem and C_NewItems.RemoveNewItem
+			and C_NewItems.IsNewItem(self.bagID, self.slotID) then
+			C_NewItems.RemoveNewItem(self.bagID, self.slotID)
+			StopNewItemGlow(self)
+		end
 	end
 
 	GameTooltip:Show()
@@ -2565,7 +2681,7 @@ function Guda_ItemButton_OnEnter(self)
 		if link then
 			local _, _, itemLink = string.find(link, "(item:%d+:%d+:%d+:%d+)")
 			if itemLink then
-				local itemName = GetItemInfo(itemLink)
+				local itemName = C_Item.GetItemInfo(itemLink)
 				-- GFWTooltip callback system
 				if GFWTooltip_Callbacks then
 					GameTooltip.gfwDone = nil  -- Reset so callbacks are not skipped
@@ -2591,7 +2707,9 @@ function Guda_ItemButton_OnEnter(self)
 		if link then
 			local itemID = addon.Modules.Utils:ExtractItemID(link)
 			if itemID then
-				local itemName, _, itemRarity, itemLevel, itemCategory, itemType, _, itemSubType = GetItemInfo(itemID)
+				local itemName, _, itemRarity, itemLevel, _, itemType, itemSubType =
+					addon.Modules.Utils:GetItemInfoByID(itemID)
+				local itemCategory = itemType
 				addon:Debug("Item: %s (ID: %s)", tostring(itemName), tostring(itemID))
 				addon:Debug("  Category: %s | Type: %s | SubType: %s", tostring(itemCategory), tostring(itemType), tostring(itemSubType))
 				addon:Debug("  Quality: %s | iLvl: %s", tostring(itemRarity), tostring(itemLevel))

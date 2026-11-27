@@ -59,8 +59,11 @@ local function CountFromSavedMailbox(mailboxData, itemID)
             if slotItemID == itemID then
                 count = count + (item.count or 1)
             elseif not slotItemID and item.name then
-                -- Fallback to name matching if link is missing
-                local targetName = GetItemInfo("item:" .. itemID .. ":0:0:0")
+                -- Fallback to name matching if link is missing.
+                -- Pass the numeric itemID: this client's GetItemInfo resolves
+                -- by ID or name only, so the old "item:ID:0:0:0" itemString
+                -- returned nil and this fallback never actually matched.
+                local targetName = C_Item.GetItemInfo(itemID)
                 if targetName == item.name then
                     count = count + (item.count or 1)
                 end
@@ -235,7 +238,44 @@ local function GetClassColor(classToken)
 	return 1.0, 1.0, 1.0
 end
 
+-- Append "Quest: <title>" when the item belongs to a quest the player is
+-- currently on. Uses the quest log rather than the item's own quest flag, so
+-- it only appears for LIVE quests -- an item left over from a completed or
+-- abandoned quest gets nothing.
+function Tooltip:AddQuestInfo(tooltip, link)
+	if not (tooltip and link and addon.Modules.QuestLog) then return end
+
+	local itemID = GetItemIDFromLink(link)
+	if not itemID then return end
+
+	local isActive, title, _, kind = addon.Modules.QuestLog:GetQuestForItem(itemID)
+	if not isActive or not title then return end
+
+	tooltip:AddLine(" ")
+	tooltip:AddLine("Quest: " .. title, 1, 0.82, 0)
+	if kind == "objective" then
+		local needed = addon.Modules.QuestLog:GetRequiredCount(itemID)
+		if needed and needed > 1 then
+			-- includeBank = true. The second argument is NOT optional in
+			-- practice: without it a player with 4 carried and 8 banked reads
+			-- "4 / 12" and goes farming for items they already own. The bank
+			-- does not have to be open for this (ClassicAPI reference,
+			-- C_Item.GetItemCount).
+			local have = C_Item.GetItemCount(itemID, true)
+			if have then
+				tooltip:AddLine(string.format("  %d / %d collected", have, needed), 0.7, 0.7, 0.7)
+			else
+				tooltip:AddLine(string.format("  Need %d", needed), 0.7, 0.7, 0.7)
+			end
+		end
+	end
+end
+
 function Tooltip:AddInventoryInfo(tooltip, link)
+	-- Quest linkage is independent of the inventory-count setting below, so
+	-- it runs before that early-return.
+	self:AddQuestInfo(tooltip, link)
+
 -- Check if the setting is enabled
 	if not addon.Modules.DB:GetSetting("showTooltipCounts") then
 		return
@@ -628,28 +668,13 @@ function Tooltip:Initialize()
 		end
 	end
 
-	-- Clear cache function
-	function Tooltip:ClearCache()
-		addon:Debug("Tooltip cache cleared")
-	end
-
-	-- Clear cache on bag updates (debounced to prevent lag on rapid updates)
-	local frame = CreateFrame("Frame")
-	local cacheClearPending = false
-	frame:RegisterEvent("BAG_UPDATE")
-	frame:SetScript("OnEvent", function()
-		if event == "BAG_UPDATE" then
-			-- Skip tooltip cache clearing while sorting (items don't change, just move)
-			if addon.Modules.SortEngine and addon.Modules.SortEngine.sortingInProgress then return end
-			if cacheClearPending then return end
-			cacheClearPending = true
-			-- Debounce: batch rapid BAG_UPDATE events (uses pooled timer)
-			Guda_ScheduleTimer(0.2, function()
-				cacheClearPending = false
-				Tooltip:ClearCache()
-			end)
-		end
-	end)
+	-- NOTE: a Tooltip:ClearCache() stub lived here, along with a BAG_UPDATE
+	-- frame and a 0.2s debounce timer whose only job was to call it. The stub
+	-- had no cache to clear -- its entire body was a debug print -- so the
+	-- frame registered for every bag update in the game to do nothing.
+	--
+	-- Cross-character inventory counts are read live from the DB when a
+	-- tooltip is built, so there is nothing to invalidate.
 
 	addon:Print("Tooltip integration enabled - Inventory displays above vendor price")
 end

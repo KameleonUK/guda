@@ -11,10 +11,19 @@ end
 local buttons = {}
 local trackedItemsInfo = {}
 
--- Check if an item is a quest item by scanning tooltip
+-- Check if an item is a quest item.
+--
+-- Routed through ItemDetection so this agrees with the rest of the addon.
+-- It used to call Utils:IsQuestItem directly, which meant Guda carried two
+-- different definitions of "quest item" -- and that path was uncached and
+-- scanned the tooltip twice per call.
 local function IsQuestItem(bagID, slotID)
-    if addon.Modules.Utils and addon.Modules.Utils.IsQuestItem then
-        return addon.Modules.Utils:IsQuestItem(bagID, slotID, nil, false, false)
+    if addon.Modules.ItemDetection and addon.Modules.BagScanner then
+        local itemData = addon.Modules.BagScanner:ScanSlot(bagID, slotID)
+        if itemData then
+            local props = addon.Modules.ItemDetection:GetItemProperties(itemData, bagID, slotID)
+            return props.isQuestItem, props.isQuestStarter
+        end
     end
     return false, false
 end

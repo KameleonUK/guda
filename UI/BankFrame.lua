@@ -26,62 +26,17 @@ local bankClickCatcher = nil
 -- Prevents false positives when item data isn't fully loaded on bank open
 -- Uses debouncing to handle rapid open/close safely
 --=====================================================
-local bankUsabilityCheckFrame = nil
-local BANK_USABILITY_CHECK_DELAY = 0.25 -- Delay before re-checking usability (seconds)
-
--- Cancel any pending deferred usability check
-local function CancelBankDeferredUsabilityCheck()
-    if bankUsabilityCheckFrame then
-        bankUsabilityCheckFrame:Hide()
-        bankUsabilityCheckFrame.pending = false
-    end
-end
-
--- Update usability tints on all visible bank item buttons
-local function UpdateAllBankUsabilityTints()
-    if not Guda_BankFrame or not Guda_BankFrame:IsShown() then return end
-
-    for _, bagParent in pairs(bankBagParents) do
-        if bagParent and bagParent.itemButtons then
-            for button in pairs(bagParent.itemButtons) do
-                if button.hasItem and button:IsShown() and Guda_ItemButton_UpdateUsableTint then
-                    Guda_ItemButton_UpdateUsableTint(button)
-                end
-            end
-        end
-    end
-end
-
--- Schedule a deferred usability check with debouncing
-local function ScheduleBankDeferredUsabilityCheck()
-    -- Create frame on first use
-    if not bankUsabilityCheckFrame then
-        bankUsabilityCheckFrame = CreateFrame("Frame")
-        bankUsabilityCheckFrame:Hide()
-        bankUsabilityCheckFrame.elapsed = 0
-        bankUsabilityCheckFrame.pending = false
-        bankUsabilityCheckFrame:SetScript("OnUpdate", function()
-            this.elapsed = this.elapsed + arg1
-            if this.elapsed >= BANK_USABILITY_CHECK_DELAY then
-                this:Hide()
-                this.pending = false
-                -- Only run if bank is still open
-                if Guda_BankFrame and Guda_BankFrame:IsShown() then
-                    -- Clear detection cache and re-check all items
-                    if addon.Modules.ItemDetection and addon.Modules.ItemDetection.ClearCache then
-                        addon.Modules.ItemDetection:ClearCache()
-                    end
-                    UpdateAllBankUsabilityTints()
-                end
-            end
-        end)
-    end
-
-    -- Reset timer (debounce behavior)
-    bankUsabilityCheckFrame.elapsed = 0
-    bankUsabilityCheckFrame.pending = true
-    bankUsabilityCheckFrame:Show()
-end
+-- NOTE: a deferred bank usability sweep used to live here -- a 250ms-debounced
+-- OnUpdate frame plus an UpdateAllBankUsabilityTints() walker.
+--
+-- It existed because deciding "can the player use this item" meant a tooltip
+-- scan that could block 50-500ms per uncached item. ItemDetection:IsUnusable
+-- is now a direct C_PlayerInfo.CanUseItem call, so the layout path tints each
+-- button inline as it builds it and nothing needs to run afterwards.
+--
+-- The deferred pass also called ItemDetection:ClearCache() on every bank open,
+-- discarding the addon-wide quest/junk detection cache purely to re-derive
+-- usability.
 
 -- Clear recently emptied slots (called when view is reset or frame hidden)
 function BankFrame:ClearRecentlyEmptiedSlots()
@@ -193,11 +148,9 @@ function Guda_BankFrame_OnShow(self)
 		BankFrame:UpdateLockState()
 	end
 
+    -- Update() tints usability inline now (C_PlayerInfo.CanUseItem is cheap),
+    -- so the deferred post-open usability pass that used to run here is gone.
    	BankFrame:Update()
-
-    -- Schedule deferred usability check to fix false positives from uncached item data
-    -- This runs after a short delay when item info is fully loaded by the WoW client
-    ScheduleBankDeferredUsabilityCheck()
 end
 
 -- OnHide
@@ -214,8 +167,8 @@ function Guda_BankFrame_OnHide(self)
         throttleFrame:Hide()
     end
 
-    -- Cancel any pending deferred usability check (debounce safety)
-    CancelBankDeferredUsabilityCheck()
+    -- (No deferred usability check to cancel any more -- tints are applied
+    -- inline during Update.)
 
     -- Clear search field
     Guda_BankFrame_ClearSearch()
@@ -368,7 +321,10 @@ function BankFrame:UpdateSingleSlot(bagID, slotID, passedButton)
         if idStr then itemID = tonumber(idStr) end
 
         if itemID then
-            local name, link, itemQuality, iLevel, _, itemType, stackCount, subType, _, equipLoc = GetItemInfo(itemID)
+            -- C_Item.GetItemInfo order via GetItemInfoByID; see the ORDER
+            -- table on Utils:GetItemInfoByID.
+            local name, link, itemQuality, iLevel, _, itemType, subType, stackCount, equipLoc =
+                addon.Modules.Utils:GetItemInfoByID(itemID)
             itemData = {
                 link = itemLink,
                 texture = texture,
@@ -1691,7 +1647,9 @@ function Guda_BankFrame_MergeStacks()
 					itemID = tonumber(itemID)
 					
 					if itemID then
-						local _, _, _, _, _, _, itemStackCount = GetItemInfo(itemID)
+						-- 8 = stackCount in C_Item.GetItemInfo order (7 in the stock
+						-- global; see the ORDER table on Utils:GetItemInfoByID).
+						local _, _, _, _, _, _, _, itemStackCount = addon.Modules.Utils:GetItemInfoByID(itemID)
 						local maxStack = tonumber(itemStackCount) or 1
 						
 						-- Only track items that can stack and aren't full
