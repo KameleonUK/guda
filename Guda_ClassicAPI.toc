@@ -10,6 +10,8 @@
 
 classicapi_check.lua
 
+libs\ClassicAPIOptionsKit\ClassicAPIOptionsKit.lua
+
 Localization.lua
 GudaShared.lua
 
@@ -47,6 +49,7 @@ UI\MailboxFrame.lua
 UI\QuestItemBar.lua
 UI\TrackedItemBar.lua
 UI\SettingsPopup.lua
+UI\Options.lua
 UI\ItemButton.xml
 UI\BagFrame.xml
 UI\BankFrame.xml

@@ -132,6 +132,11 @@ function DB:Initialize()
 	if Guda_CharDB.settings.markUnusableItems == nil then
 		Guda_CharDB.settings.markUnusableItems = true
 	end
+	-- Durability bar on damaged equipment. Off by default: it is new, and most
+	-- players' bags hold nothing damaged most of the time.
+	if Guda_CharDB.settings.showDurability == nil then
+		Guda_CharDB.settings.showDurability = false
+	end
 	if Guda_CharDB.settings.mergedGroups == nil then
 		Guda_CharDB.settings.mergedGroups = {}
 	end

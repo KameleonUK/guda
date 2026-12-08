@@ -112,6 +112,18 @@ function Main:Initialize()
         -- Setup slash commands
         Main:SetupSlashCommands()
 
+        -- Build the native AddOn Options pages LAST, and inside a pcall: an
+        -- error while building the panel must not abort the rest of startup
+        -- (the addon's real work is already done above, but anything added
+        -- after this point would be skipped).
+        if addon.Modules.Options and addon.Modules.Options.Build then
+            local ok, err = pcall(addon.Modules.Options.Build, addon.Modules.Options)
+            if not ok then
+                -- Unchanged, so it keeps its "file:line:" and reaches BugSack.
+                geterrorhandler()(err)
+            end
+        end
+
         -- Mark addon ready for keybind wrappers and process any pending toggles
         addon._ready = true
         if addon._pendingToggleBags then
@@ -258,8 +270,20 @@ function Main:SetupSlashCommands()
                 end
             end
 
-        elseif msg == "settings" or msg == "options" or msg == "config" then
-            -- Open settings window
+        elseif msg == "options" or msg == "config" then
+            -- Open the native AddOn Options pages (Game Menu > AddOn Options).
+            -- Falls back to Guda's own window if the panel did not build.
+            if not (addon.Modules.Options and addon.Modules.Options:Open()) then
+                if Guda_OpenSettings then
+                    Guda_OpenSettings()
+                else
+                    addon:Print(L["Settings window not available"])
+                end
+            end
+
+        elseif msg == "settings" then
+            -- Guda's own settings window, which still owns the category editor
+            -- and the guide. Kept separate from "options" so both are reachable.
             if Guda_OpenSettings then
                 Guda_OpenSettings()
             elseif addon.Modules.SettingsPopup and addon.Modules.SettingsPopup.Toggle then

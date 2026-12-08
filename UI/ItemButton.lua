@@ -909,6 +909,52 @@ end
 -- The old IsItemUnusable, IsRedColor, and durabilityPattern have been removed
 -- to prevent redundant tooltip scanning - all detection is now centralized.
 
+-- Durability bar for damaged equipment (C_Container.GetContainerItemDurability).
+--
+-- Bags only: bank slots are addressable by that API only while the bank window
+-- is open, and cached/other-character views have no durability data at all.
+-- Items with no durability return nothing, which is most of the inventory.
+local function Guda_ItemButton_UpdateDurability(self)
+	-- Clear first, so a slot that changes item does not keep a stale bar.
+	if self.durabilityBar then
+		self.durabilityBar:Hide()
+	end
+
+	if not Guda or not Guda.Modules or not Guda.Modules.DB then return end
+	if not Guda.Modules.DB:GetSetting("showDurability") then return end
+
+	if not self or not self.hasItem or not self.bagID or not self.slotID then return end
+	if self.isReadOnly or self.otherChar or self.isBank or self.isMail then return end
+	if not (C_Container and C_Container.GetContainerItemDurability) then return end
+
+	local current, maximum = C_Container.GetContainerItemDurability(self.bagID, self.slotID)
+	if not current or not maximum or maximum <= 0 then return end
+
+	local pct = current / maximum
+	-- Undamaged gear is the common case; no bar keeps the button clean.
+	if pct >= 1 then return end
+
+	if not self.durabilityBar then
+		local bar = self:CreateTexture(nil, "OVERLAY")
+		bar:SetTexture("Interface\\Buttons\\WHITE8x8")
+		bar:SetHeight(2)
+		bar:SetPoint("BOTTOMLEFT", self, "BOTTOMLEFT", 2, 2)
+		self.durabilityBar = bar
+	end
+
+	local width = (self:GetWidth() or 37) - 4
+	self.durabilityBar:SetWidth(math.max(1, width * pct))
+	-- Green down to amber down to red, so a glance is enough.
+	if pct > 0.5 then
+		self.durabilityBar:SetVertexColor(0.1, 0.9, 0.1, 0.9)
+	elseif pct > 0.2 then
+		self.durabilityBar:SetVertexColor(1.0, 0.8, 0.0, 0.9)
+	else
+		self.durabilityBar:SetVertexColor(0.9, 0.2, 0.2, 0.9)
+	end
+	self.durabilityBar:Show()
+end
+
 -- Apply/remove red tint on item texture for unusable items.
 -- When cacheOnly is true, skips the tooltip scan on cold cache and returns
 -- untinted — the deferred pass in BagFrame fills in tints later.
@@ -1960,6 +2006,9 @@ function Guda_ItemButton_SetItem(self, bagID, slotID, itemData, isBank, otherCha
         if Guda_ItemButton_UpdateUsableTint then
             Guda_ItemButton_UpdateUsableTint(self, true)
         end
+
+        -- Durability bar for damaged equipment (bags only).
+        Guda_ItemButton_UpdateDurability(self)
     else
         -- Clear empty slot
         ClearItemButton(self, emptySlotBg, countText, bagID)

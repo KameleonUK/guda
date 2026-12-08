@@ -890,12 +890,34 @@ function CategoryManager:EvaluateRule(rule, itemData, bagID, slotID, isOtherChar
         return (itemData.class == ruleValue) or (itemData.type == ruleValue)
 
     elseif ruleType == "itemSubtype" then
+        -- Matches the item's SUBCLASS ("Cloth", "Potion", "One-Handed Swords")
+        -- or its EQUIP LOCATION ("INVTYPE_TRINKET", "INVTYPE_FINGER").
+        --
+        -- Both, because rules of each kind exist and have to keep working. The
+        -- built-in Trinket category is `itemSubtype = "INVTYPE_TRINKET"`, which
+        -- is an equip location, not a subclass -- it matched only because the
+        -- old GetItemInfo destructure was one field out and put equipLoc into
+        -- itemData.subclass. Correcting that alignment broke this rule and
+        -- dropped every trinket into Armor. User-defined rules may rely on
+        -- either kind, so the match checks both fields rather than migrating.
         local subclass = itemData.subclass or ""
-        -- Check for partial match (e.g., "Food" matches "Food & Drink")
-        if string.find(subclass, ruleValue) then
+        local equipSlot = itemData.equipSlot or ""
+
+        -- Exact matches first: an equip-location rule should not partial-match
+        -- some unrelated subclass, and vice versa.
+        if subclass == ruleValue or equipSlot == ruleValue then
             return true
         end
-        return subclass == ruleValue
+
+        -- Partial match on the subclass only (e.g. "Food" matches
+        -- "Food & Drink"). Equip locations are exact tokens, and a partial
+        -- match there would be wrong: "INVTYPE_WEAPON" is a prefix of
+        -- "INVTYPE_WEAPONMAINHAND" and "INVTYPE_WEAPONOFFHAND".
+        if ruleValue ~= "" and string.find(subclass, ruleValue, 1, true) then
+            return true
+        end
+
+        return false
 
     elseif ruleType == "namePattern" then
         local itemName = itemData.name or ""
@@ -1108,10 +1130,22 @@ function CategoryManager:CategorizeItemInner(itemData, bagID, slotID, isOtherCha
     end
     cacheMisses = cacheMisses + 1
 
-    -- Reclassify equippable items that have wrong itemType (e.g. Trade Goods trinkets/devices)
-    -- If subclass indicates an equip slot, treat as Armor
-    if itemData and itemData.subclass then
-        local sub = itemData.subclass
+    -- Reclassify equippable items whose itemType is misleading (e.g. a Trade
+    -- Goods engineering device that is actually worn in the trinket slot): if
+    -- the item has an armour equip location, treat its class as Armor so the
+    -- equipment categories can see it.
+    --
+    -- Reads itemData.equipSlot. This used to read itemData.subclass, which held
+    -- these INVTYPE_ tokens only because the old GetItemInfo destructure was one
+    -- field out; equipSlot is where the equip location actually lives.
+    --
+    -- Note the Trinket category has a HIGHER priority (72) than Armor (70), so
+    -- a real trinket still lands in Trinket rather than Armor -- this only
+    -- widens what the equipment categories consider, it does not decide which
+    -- one wins. CategoryManager sorts candidates by priority (GetSortedCategories).
+    local equipSlot = itemData and (itemData.equipSlot or itemData.subclass)
+    if equipSlot then
+        local sub = equipSlot
         if sub == "INVTYPE_TRINKET" or sub == "INVTYPE_FINGER" or sub == "INVTYPE_NECK"
             or sub == "INVTYPE_HEAD" or sub == "INVTYPE_SHOULDER" or sub == "INVTYPE_CHEST"
             or sub == "INVTYPE_WAIST" or sub == "INVTYPE_LEGS" or sub == "INVTYPE_FEET"

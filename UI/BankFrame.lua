@@ -332,9 +332,14 @@ function BankFrame:UpdateSingleSlot(bagID, slotID, passedButton)
                 quality = quality or itemQuality or 0,  -- Prefer GetContainerItemInfo, fallback to GetItemInfo
                 name = name,
                 iLevel = iLevel,
+                -- Field names MUST match Data/BagScanner.lua:ScanSlot:
+                -- CategoryManager reads .class and .equipSlot. This table
+                -- used "equipLoc" and set no .class at all, so category
+                -- rules keyed on either silently failed here.
                 type = itemType,
+                class = itemType,
                 subclass = subType,
-                equipLoc = equipLoc,
+                equipSlot = equipLoc,
                 stackSize = stackCount or 1,
                 locked = locked,
             }

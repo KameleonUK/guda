@@ -902,6 +902,13 @@ local function AddSortKeys(items)
 			local itemCategory = d.class
 			local itemType = d.type
 			local itemSubType = d.subclass
+			-- The equip location ("INVTYPE_HEAD"), which is NOT the subclass.
+			-- EQUIP_SLOT_ORDER is keyed on these tokens; it used to be looked up
+			-- with itemSubType, which only worked while the old GetItemInfo
+			-- destructure was one field out and put equipLoc into .subclass.
+			-- With that corrected, every equippable item scored 999 and gear
+			-- stopped sorting by slot.
+			local itemEquipSlot = d.equipSlot
 			local itemTexture = d.texture
 			local itemStackSize = d.stackSize or 1
 
@@ -960,7 +967,7 @@ local function AddSortKeys(items)
 					item.isEquippable = false -- Treat junk gear as junk, not gear
 				elseif isEquippable then
 					item.sortedClass = 1 -- All equippable gear gets priority class
-					item.equipSlotOrder = EQUIP_SLOT_ORDER[itemSubType] or 999
+					item.equipSlotOrder = EQUIP_SLOT_ORDER[itemEquipSlot] or 999
 				else
 					-- Override misclassified Quest items (e.g. Juju consumables) to Consumable
 					if itemCategory == "Quest" and (addon.Constants.QUEST_CATEGORY_EXCLUSIONS and addon.Constants.QUEST_CATEGORY_EXCLUSIONS[itemID]) then
@@ -1260,7 +1267,9 @@ local function CollectItems(bagIDs, pinnedSlots)
 							type = itemType,
 							class = category,
 							subclass = subType,
-							equipLoc = equipLoc,
+							-- equipSlot, not equipLoc: CategoryManager reads
+							-- .equipSlot (as Data/BagScanner.lua sets it).
+							equipSlot = equipLoc,
 							stackSize = stackCount or 1,
 							locked = locked,
 						},
