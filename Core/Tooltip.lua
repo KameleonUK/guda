@@ -182,17 +182,51 @@ local function CountCurrentCharacterItems(itemID)
     -- Count bags in real-time
     bagCount = CountFromLiveContainer({0, 1, 2, 3, 4, -2}, itemID)
 
-    -- Count bank: live if open, otherwise from saved data
+    -- Count bank. Three tiers, best first.
+    --
+    -- 1. Bank open: walk the slots, same as bags.
+    -- 2. Bank closed: derive it. C_Item.GetItemCount(id, true) counts bags +
+    --    bank, so subtracting the bags-only call leaves the bank. Both calls
+    --    read the same instant, so the difference cannot be torn. Verified in
+    --    game on Turtle 1.12.1 + ClassicAPI: with 14 of an item banked and
+    --    none carried, GetItemCount(id) = 0 and GetItemCount(id, true) = 14.
+    --    This is the only tier that stays correct when another character or a
+    --    previous session changed the bank -- the saved snapshot does not.
+    -- 3. Neither available: the saved snapshot, which may be stale.
+    --
+    -- Tier 2 is a COUNT only. It cannot say which slot an item sits in, so it
+    -- does not replace the snapshot that drives the remote bank *view* in
+    -- UI/BankFrame.lua -- that still needs a real scan.
     local bankFrame = getglobal("BankFrame")
     if bankFrame and bankFrame:IsVisible() then
         -- Main bank + bank bags
         bankCount = CountFromLiveContainer({-1, 5, 6, 7, 8, 9, 10, 11}, itemID)
     else
-        -- Use saved data
-        local playerName = addon.Modules.DB:GetPlayerFullName()
-        local charData = Guda_DB and Guda_DB.characters and Guda_DB.characters[playerName]
-        if charData then
-            bankCount = CountFromSavedContainers(charData.bank, itemID)
+        local derived = nil
+        if C_Item and C_Item.GetItemCount then
+            local withBank = C_Item.GetItemCount(itemID, true)
+            local bagsOnly = C_Item.GetItemCount(itemID)
+            if withBank and bagsOnly then
+                local diff = withBank - bagsOnly
+                -- A negative difference would mean the two calls disagree
+                -- about which containers they cover (the keyring, say). That
+                -- should not happen, but guessing wrong here shows the player
+                -- a false total, so fall through to the snapshot instead.
+                if diff >= 0 then
+                    derived = diff
+                end
+            end
+        end
+
+        if derived then
+            bankCount = derived
+        else
+            -- Use saved data
+            local playerName = addon.Modules.DB:GetPlayerFullName()
+            local charData = Guda_DB and Guda_DB.characters and Guda_DB.characters[playerName]
+            if charData then
+                bankCount = CountFromSavedContainers(charData.bank, itemID)
+            end
         end
     end
 

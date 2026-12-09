@@ -419,17 +419,48 @@ end
 
 -- Helper function to check if an item is a quest item
 -- Uses centralized ItemDetection module
+--
+-- ClassicAPI refinement (O4): ItemDetection answers both questions from the
+-- client's item record (bindType == 4, startQuest ~= 0), which is exact but
+-- PER ITEM. It cannot know whether the quest an item starts is already in the
+-- player's log, because that is per character, not per item.
+--
+-- C_Container.GetContainerItemQuestInfo is per SLOT and returns isActive, so
+-- the exclamation mark can be reserved for quests not yet accepted. Without
+-- it, a quest starter keeps the "available quest" mark forever -- including
+-- after you have accepted the quest, when the item is just a quest item you
+-- are carrying. The question mark is the correct mark then.
+--
+-- Only ever DOWNGRADES starter -> plain quest item, and only on a definite
+-- isActive == true. An uncached slot (the reference warns the first read of an
+-- item can come back blank), a bank slot, or a missing API all leave the
+-- existing answer untouched, so this cannot make the marker worse.
 local function IsQuestItem(bagID, slotID, isBank, itemData)
+    local isQuestItem, isQuestStarter
+
     -- Use ItemDetection if available
     if addon and addon.Modules and addon.Modules.ItemDetection then
         local props = addon.Modules.ItemDetection:GetItemProperties(itemData, bagID, slotID)
-        return props.isQuestItem, props.isQuestStarter
+        isQuestItem, isQuestStarter = props.isQuestItem, props.isQuestStarter
+    elseif addon and addon.Modules and addon.Modules.Utils and addon.Modules.Utils.IsQuestItem then
+        -- Fallback to Utils
+        isQuestItem, isQuestStarter = addon.Modules.Utils:IsQuestItem(bagID, slotID, nil, false, isBank)
+    else
+        return false, false
     end
-    -- Fallback to Utils
-    if addon and addon.Modules and addon.Modules.Utils and addon.Modules.Utils.IsQuestItem then
-        return addon.Modules.Utils:IsQuestItem(bagID, slotID, nil, false, isBank)
+
+    -- Refine the starter flag against the player's quest log.
+    if isQuestStarter and not isBank and bagID and slotID
+       and C_Container and C_Container.GetContainerItemQuestInfo then
+        local questInfo = C_Container.GetContainerItemQuestInfo(bagID, slotID)
+        if questInfo and questInfo.questID and questInfo.isActive == true then
+            -- Quest already accepted: carry it as a quest item, not an
+            -- offer. isQuestItem stays true, so the golden border remains.
+            isQuestStarter = false
+        end
     end
-    return false, false
+
+    return isQuestItem, isQuestStarter
 end
 
 --=====================================================

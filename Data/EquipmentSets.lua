@@ -80,6 +80,72 @@ local kIgnoredOutfitterCategories = {
     Special = true,
 }
 
+-- Scan the client's OWN equipment sets (ClassicAPI, O5).
+--
+-- This is a third source, independent of Outfitter and ItemRack. ClassicAPI
+-- gives the 1.12 client a native equipment-set store (C_EquipmentSet), and
+-- until now guda could not see those sets at all -- a player using native
+-- sets and neither addon got no set categories and no set protection.
+--
+-- GetItemIDs(setID) returns { [slot] = value } over the 19 paperdoll slots,
+-- where the value is an itemID, or one of three sentinels that are NOT item
+-- IDs and must be filtered out:
+--   0  -> the set saved this slot as empty
+--   1  -> the slot is ignored
+--  -1  -> itemID unknown (set saved before ClassicAPI stored itemIDs)
+-- Filtering on "> 1" drops all three, which is why this does not use the
+-- "> 0" test the Outfitter scanner uses.
+--
+-- Deliberately uses GetItemIDs, not GetItemLocations: locations only resolve
+-- bank items while the bank window is open, and would go stale as soon as an
+-- item moved. The itemID list is what the set actually remembers, and it is
+-- what setData is keyed on.
+local function ScanNativeEquipmentSets()
+    if not C_EquipmentSet then return false end
+    if not (C_EquipmentSet.GetEquipmentSetIDs and C_EquipmentSet.GetEquipmentSetInfo
+            and C_EquipmentSet.GetItemIDs) then
+        return false
+    end
+
+    local setIDs = C_EquipmentSet.GetEquipmentSetIDs()
+    if not setIDs then return false end
+
+    addon:Debug("EquipmentSets: Scanning native equipment sets...")
+
+    local scannedSets = 0
+    for _, setID in ipairs(setIDs) do
+        local setName = C_EquipmentSet.GetEquipmentSetInfo(setID)
+        if setName then
+            local slotItems = C_EquipmentSet.GetItemIDs(setID)
+            if slotItems then
+                local itemIDs = {}
+                local found = 0
+                for _, value in pairs(slotItems) do
+                    local itemID = tonumber(value)
+                    -- > 1 rejects the 0 / 1 / -1 sentinels above.
+                    if itemID and itemID > 1 then
+                        itemIDs[itemID] = true
+                        found = found + 1
+                    end
+                end
+
+                -- An empty set would otherwise create a category that can
+                -- never match anything.
+                if found > 0 then
+                    -- Name collision with an Outfitter or ItemRack set of the
+                    -- same name: last writer wins, as it already does between
+                    -- those two. Recorded in source so /guda debug shows which.
+                    setData[setName] = { itemIDs = itemIDs, source = "Native" }
+                    scannedSets = scannedSets + 1
+                end
+            end
+        end
+    end
+
+    addon:Debug("EquipmentSets: Scanned %d native equipment sets", scannedSets)
+    return scannedSets > 0
+end
+
 local function ScanOutfitter()
     -- Check if Outfitter is loaded and initialized
     if not Outfitter_GetCategoryOrder then return false end
@@ -253,6 +319,10 @@ end
 local function FullScan()
     setData = {}
 
+    -- Native sets scan first so a same-named addon set overrides them,
+    -- keeping the previous behaviour for anyone already using Outfitter or
+    -- ItemRack.
+    local hasNative = ScanNativeEquipmentSets()
     local hasOutfitter = ScanOutfitter()
     local hasItemRack = ScanItemRack()
 
@@ -263,9 +333,17 @@ local function FullScan()
         addon.Modules.CategoryManager:SyncEquipmentSetCategories()
     end
 
-    if hasOutfitter or hasItemRack then
+    if hasNative or hasOutfitter or hasItemRack then
         addon:Debug("EquipmentSets: Full scan complete, %d total sets", table.getn(EquipmentSets:GetAllSetNames()))
     end
+end
+
+-- True when the client has native equipment sets available to read.
+-- GetNumEquipmentSets loads the store on its first call after login.
+local function HasNativeEquipmentSets()
+    if not (C_EquipmentSet and C_EquipmentSet.GetNumEquipmentSets) then return false end
+    local n = C_EquipmentSet.GetNumEquipmentSets()
+    return (n or 0) > 0
 end
 
 -------------------------------------------
@@ -301,6 +379,12 @@ function EquipmentSets:Initialize()
         -- Check if ItemRack is already loaded (stock or fork)
         if IsItemRackLoaded() then
             itemRackReady = true
+            FullScan()
+        end
+
+        -- Native sets need no addon, so nothing above would trigger a scan
+        -- for a player who uses only the client's own equipment sets.
+        if HasNativeEquipmentSets() then
             FullScan()
         end
     end, "EquipmentSets")
@@ -345,8 +429,19 @@ function EquipmentSets:Initialize()
     if IsItemRackLoaded() then
         itemRackReady = true
     end
-    if outfitterReady or itemRackReady then
+    if outfitterReady or itemRackReady or HasNativeEquipmentSets() then
         FullScan()
+    end
+
+    -- Native sets can be created, saved, renamed or deleted at any time
+    -- during play. EQUIPMENT_SETS_CHANGED is the client's own notification
+    -- that its store changed, so the set categories follow along instead of
+    -- being stuck with whatever existed at login.
+    if addon.Modules.Events and C_EquipmentSet then
+        addon.Modules.Events:Register("EQUIPMENT_SETS_CHANGED", function()
+            addon:Debug("EquipmentSets: EQUIPMENT_SETS_CHANGED, rescanning")
+            FullScan()
+        end, "EquipmentSets")
     end
 
     addon:Debug("EquipmentSets: Module initialized")
