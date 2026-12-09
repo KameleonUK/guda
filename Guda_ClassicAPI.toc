@@ -18,6 +18,7 @@ GudaShared.lua
 Core\Init.lua
 Core\Theme.lua
 Core\Constants.lua
+Core\HotKeys.lua
 Core\Database.lua
 Core\SharedData.lua
 DB\QuestItems.lua

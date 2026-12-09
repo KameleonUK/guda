@@ -140,59 +140,11 @@ end
 -- nowhere the player can see. Grouped by what you click rather than by
 -- modifier, which is how someone looks them up.
 --
--- Sources, so this can be re-checked when the handlers change:
---   UI/ItemButton.lua      bag and bank item buttons
---   UI/TrackedItemBar.lua  tracked item bar
---   UI/QuestItemBar.lua    quest item bar
---   UI/BagFrame.lua        bag window, money frame
---   UI/BankFrame.lua       bank money frame
---   UI/SettingsPopup.lua   category editor drop zone
+-- The combinations and descriptions come from Core/HotKeys.lua, which the
+-- click handlers ALSO read. This page previously kept its own copy of the
+-- list, which could drift out of step with the handlers without anything
+-- failing; one registry removes that possibility.
 --===========================================================================
-local HOTKEYS = {
-    {
-        group = "Bag & bank items",
-        rows = {
-            { keys = "Ctrl + Right-Click",
-              what = "Lock or unlock the item, so sorting skips it and it cannot be disenchanted. On an item in an equipment set (with set protection on) this toggles that item's exception instead." },
-            { keys = "Alt + Right-Click",
-              what = "Pin or unpin the slot. A pinned slot is left alone by sorting. Works on empty slots too." },
-            { keys = "Alt + Left-Click",
-              what = "Track the item. A unique quest item goes to the Quest Item Bar; anything else toggles on the Tracked Item Bar with a running count." },
-            { keys = "Shift + Left-Click",
-              what = "Put the item link in the chat box. For cached items: another character's bags, a read-only view, or the bank while it is closed." },
-            { keys = "Ctrl + Click",
-              what = "On a mailbox item, previews it. This is the only click a mailbox item accepts." },
-            { keys = "Left-Drag",
-              what = "Pick the item up. In category view, dropping it on another item moves it to that item's category." },
-        },
-    },
-    {
-        group = "Tracked Item Bar",
-        rows = {
-            { keys = "Left-Click",        what = "Use the item." },
-            { keys = "Alt + Left-Click",  what = "Stop tracking the item and take it off the bar." },
-            { keys = "Shift + Left-Drag", what = "Move the bar. Its position is saved." },
-        },
-    },
-    {
-        group = "Quest Item Bar",
-        rows = {
-            { keys = "Left-Click",        what = "Use the quest item. Carrying an item instead pins it into that slot." },
-            { keys = "Right-Click",       what = "Use the quest item." },
-            { keys = "Alt + Right-Click", what = "Clear the slot's pinned item." },
-            { keys = "Shift + Left-Drag", what = "Move the bar. Its position is saved." },
-            { keys = "Hover, then click", what = "Hovering a slot opens a list of your other quest items; clicking one pins it to that slot." },
-        },
-    },
-    {
-        group = "Windows",
-        rows = {
-            { keys = "Right-Click",  what = "On the money display, in bags or at the bank: opens the gold tracking menu, where characters can be shown, hidden or removed." },
-            { keys = "Left-Drag",    what = "Move the bag window, by its body, toolbar, money area or item area. Blocked while \"Lock bag window position\" is on." },
-        },
-    },
-}
-
 local KEYBINDS = {
     { binding = "GUDA_TOGGLE_BAGS",        label = "Toggle bags" },
     { binding = "GUDA_TOGGLE_BANK",        label = "Toggle bank" },
@@ -218,15 +170,22 @@ local function BuildHotKeysPage(Kit, bind)
         bind = bind,
     })
 
-    for _, section in ipairs(HOTKEYS) do
-        page:Header(section.group)
-        for _, row in ipairs(section.rows) do
-            -- Two Text blocks per row rather than one: the key combination in
-            -- gold so the eye can run down the column, the description under
-            -- it wrapped by the kit at the container's width.
-            page:Text("|cffffd200" .. row.keys .. "|r")
-            page:Text(row.what)
-            page:Spacer()
+    local HK = addon.Modules.HotKeys
+    if HK then
+        for _, ctx in ipairs(HK.CONTEXTS) do
+            local actions = HK:GetActionsForContext(ctx.id)
+            if table.getn(actions) > 0 then
+                page:Header(ctx.label)
+                for _, action in ipairs(actions) do
+                    -- Two Text blocks per row rather than one: the key
+                    -- combination in gold so the eye can run down the column,
+                    -- the description under it wrapped by the kit at the
+                    -- container's width.
+                    page:Text("|cffffd200" .. HK:GetComboText(ctx.id, action.id) .. "|r")
+                    page:Text(action.what)
+                    page:Spacer()
+                end
+            end
         end
     end
 

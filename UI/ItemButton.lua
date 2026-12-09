@@ -417,6 +417,17 @@ end
 
 -- Use shared tooltip from Utils module (retrieved on-demand to ensure Utils is loaded)
 
+-- Does the click in progress match a registered hot-key action?
+--
+-- Thin wrapper over Core/HotKeys.lua. Falls back to false if the module is
+-- somehow absent, which leaves the click to the default handler rather than
+-- erroring inside an OnClick script.
+local function HotKeyMatches(context, id, button)
+    local HK = addon and addon.Modules and addon.Modules.HotKeys
+    if not HK then return false end
+    return HK:Matches(context, id, button)
+end
+
 -- Helper function to check if an item is a quest item
 -- Uses centralized ItemDetection module
 --
@@ -1302,8 +1313,12 @@ function Guda_ItemButton_OnLoad(self)
             return
         end
 
-        -- Lock/unlock item with Ctrl+Right-Click
-        if IsControlKeyDown() and arg1 == "RightButton" and this.hasItem and not this.otherChar and not this.isReadOnly then
+        -- Lock/unlock item. Combination comes from the HotKeys registry
+        -- (Core/HotKeys.lua) so it stays in step with the Hot Keys page
+        -- and can be rebound later. The guards below are unchanged:
+        -- they decide whether the action is legal on this slot, which is
+        -- a separate question from which keys are held.
+        if HotKeyMatches("bagitem", "lockItem", arg1) and this.hasItem and not this.otherChar and not this.isReadOnly then
             local link = GetContainerItemLink(this.bagID, this.slotID)
             if link and addon and addon.Modules and addon.Modules.Utils and addon.Modules.DB then
                 local itemID = addon.Modules.Utils:ExtractItemID(link)
@@ -1346,8 +1361,8 @@ function Guda_ItemButton_OnLoad(self)
             return
         end
 
-        -- Pin/unpin slot with Alt+Right-Click
-        if IsAltKeyDown() and arg1 == "RightButton" and not this.otherChar and not this.isReadOnly then
+        -- Pin/unpin slot (HotKeys registry; see above).
+        if HotKeyMatches("bagitem", "pinSlot", arg1) and not this.otherChar and not this.isReadOnly then
             if this.bagID ~= nil and this.slotID and addon.Modules.DB then
                 local isNowPinned = addon.Modules.DB:TogglePinnedSlot(this.bagID, this.slotID)
                 local itemName = ""
@@ -1370,7 +1385,8 @@ function Guda_ItemButton_OnLoad(self)
             return
         end
 
-        if IsAltKeyDown() and arg1 == "LeftButton" and this.hasItem and not this.otherChar and not this.isReadOnly then
+        -- Track item (HotKeys registry; see above).
+        if HotKeyMatches("bagitem", "trackItem", arg1) and this.hasItem and not this.otherChar and not this.isReadOnly then
             local link = GetContainerItemLink(this.bagID, this.slotID)
             if link and addon and addon.Modules and addon.Modules.Utils then
                 local itemID = addon.Modules.Utils:ExtractItemID(link)
@@ -1409,7 +1425,8 @@ function Guda_ItemButton_OnLoad(self)
         end
         
         -- Shift-click to link cached items to chat (remote bank, read-only, or closed bank)
-        if IsShiftKeyDown() and arg1 == "LeftButton" and this.hasItem then
+        -- Link item in chat (HotKeys registry; see above).
+        if HotKeyMatches("bagitem", "linkItem", arg1) and this.hasItem then
             if this.otherChar or this.isReadOnly or (this.isBank and this.bagID == -1 and not (getglobal("BankFrame") and getglobal("BankFrame"):IsVisible())) then
                 local link = this.itemData and this.itemData.link
                 if link and ChatFrameEditBox and ChatFrameEditBox:IsVisible() then
